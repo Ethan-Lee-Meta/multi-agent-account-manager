@@ -1,5 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod agentos;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;
@@ -3609,8 +3610,9 @@ async fn download_and_install_update(
 }
 
 #[tauri::command]
-async fn apply_frontend_hot_update(app: AppHandle) -> Result<InstallUpdateOutcome, String> {
-  hot_update::apply_frontend_hot_update(&app).await
+async fn apply_frontend_hot_update(_app: AppHandle) -> Result<InstallUpdateOutcome, String> {
+  // AgentOS fork：禁用前端热更新（远程下发界面代码通道），见 docs/安全审计-账号泄露与远程控制.md
+  Err("前端热更新已在此 fork 中禁用".to_string())
 }
 
 #[tauri::command]
@@ -4573,6 +4575,21 @@ pub fn run() {
       build_diagnostic_preview,
       export_diagnostic_bundle,
       submit_diagnostic_report,
+      agentos::agentos_health,
+      agentos::agentos_create_goal,
+      agentos::agentos_list_goals,
+      agentos::agentos_list_nodes,
+      agentos::agentos_list_events,
+      agentos::agentos_assign_node,
+      agentos::agentos_advance,
+      agentos::agentos_complete_node,
+      agentos::agentos_approve_node,
+      agentos::agentos_templates,
+      agentos::agentos_kb_add,
+      agentos::agentos_kb_search,
+      agentos::agentos_schedule_add,
+      agentos::agentos_schedule_due,
+      agentos::agentos_stats,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

@@ -1,0 +1,744 @@
+//! AgentOS 编排层（阶段0-4）：任务图、事件账本、预算/审批/验证/模板、
+//! 知识库、定时触发。只新增模块，不改 protocol_* 登录实现。
+pub mod store;
+
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use store::{now_ms, Event, Goal, Store, TaskNode};
+use tauri::{AppHandle, Manager};
+
+static STORE: OnceLock<Mutex<Option<Store>>> = OnceLock::new();
+
+fn with_store<T>(app: &AppHandle, f: impl FnOnce(&Store) -> Result<T, String>) -> Result<T, String> {
+  let cell = STORE.get_or_init(|| Mutex::new(None));
+  let mut guard = cell.lock().map_err(|_| "agentos store lock poisoned".to_string())?;
+  if guard.is_none() {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    *guard = Some(Store::open(&dir.join("agentos.db"))?);
+  }
+  f(guard.as_ref().unwrap())
+}
+
+// ---------- 纯逻辑（可单测） ----------
+
+/// 依赖全部完成且自身 pending 的节点 = ready；检测环。
+pub fn ready_node_ids(nodes: &[TaskNode]) -> Result<Vec<String>, String> {
+  let by_id: HashMap<&str, &TaskNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+  // 环检测（DFS）
+  fn visit<'a>(
+    id: &'a str,
+    by_id: &HashMap<&'a str, &'a TaskNode>,
+    state: &mut HashMap<&'a str, u8>,
+  ) -> Result<(), String> {
+    match state.get(id) {
+      Some(1) => return Err(format!("任务图存在环: {id}")),
+      Some(2) => return Ok(()),
+      _ => {}
+    }
+    state.insert(id, 1);
+    if let Some(n) = by_id.get(id) {
+      for dep in &n.depends_on {
+        visit(dep, by_id, state)?;
+      }
+    }
+    state.insert(id, 2);
+    Ok(())
+  }
+  let mut state = HashMap::new();
+  for n in nodes {
+    visit(&n.id, &by_id, &mut state)?;
+  }
+  Ok(nodes
+    .iter()
+    .filter(|n| n.status == "pending")
+    .filter(|n| {
+      n.depends_on.iter().all(|d| {
+        by_id.get(d.as_str()).map(|x| x.status == "done").unwrap_or(false)
+      })
+    })
+    .map(|n| n.id.clone())
+    .collect())
+}
+
+pub fn budget_exceeded(goal: &Goal) -> bool {
+  goal.budget_limit > 0.0 && goal.budget_spent >= goal.budget_limit
+}
+
+/// 极简 cron：支持 "分 时 日 月 周"，字段为 * 或数字或 */n。
+/// 返回 from_ms 之后下一次触发（分钟粒度，UTC+8 本地语义由调用方偏移处理，
+/// 这里按 UTC 计算并在文档中注明）。
+pub fn next_cron_ms(expr: &str, from_ms: i64) -> Result<i64, String> {
+  let fields: Vec<&str> = expr.split_whitespace().collect();
+  if fields.len() != 5 {
+    return Err("cron 需 5 个字段: 分 时 日 月 周".into());
+  }
+  let parse = |f: &str, max: i64| -> Result<HashSet<i64>, String> {
+    if f == "*" {
+      return Ok((0..=max).collect());
+    }
+    if let Some(step) = f.strip_prefix("*/") {
+      let step: i64 = step.parse().map_err(|_| "cron 步长无效".to_string())?;
+      if step <= 0 {
+        return Err("cron 步长无效".into());
+      }
+      return Ok((0..=max).step_by(step as usize).collect());
+    }
+    f.split(',')
+      .map(|p| p.parse::<i64>().map_err(|_| "cron 字段无效".to_string()))
+      .collect()
+  };
+  let mins = parse(fields[0], 59)?;
+  let hours = parse(fields[1], 23)?;
+  let doms = parse(fields[2], 31)?;
+  let months = parse(fields[3], 12)?;
+  let dows = parse(fields[4], 6)?;
+  // 从下一分钟起逐分钟找，最多找 366 天
+  let mut t = (from_ms / 60_000 + 1) * 60_000;
+  for _ in 0..(366 * 24 * 60) {
+    let days = t.div_euclid(86_400_000);
+    let tod = t.rem_euclid(86_400_000);
+    let (hour, min) = (tod / 3_600_000, (tod % 3_600_000) / 60_000);
+    // civil from days (Howard Hinnant 算法)
+    let z = days + 719_468;
+    let _era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dom = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let dow = (days + 4).rem_euclid(7); // 1970-01-01 周四
+    if mins.contains(&min)
+      && hours.contains(&hour)
+      && doms.contains(&dom)
+      && months.contains(&month)
+      && dows.contains(&dow)
+    {
+      return Ok(t);
+    }
+    t += 60_000;
+  }
+  Err("cron 一年内无触发点".into())
+}
+
+/// 知识库切分与词频余弦检索（无外部嵌入依赖的基线实现；
+/// 后续可替换为 embedding 向量，接口不变）。
+pub fn chunk_text(text: &str, size: usize) -> Vec<String> {
+  let chars: Vec<char> = text.chars().collect();
+  if chars.is_empty() {
+    return vec![];
+  }
+  chars
+    .chunks(size.max(50))
+    .map(|c| c.iter().collect::<String>())
+    .filter(|s| !s.trim().is_empty())
+    .collect()
+}
+
+pub fn term_freq(text: &str) -> HashMap<String, f64> {
+  let mut map = HashMap::new();
+  let lower = text.to_lowercase();
+  let mut cur = String::new();
+  let mut flush = |cur: &mut String, map: &mut HashMap<String, f64>| {
+    if cur.len() >= 2 {
+      *map.entry(cur.clone()).or_insert(0.0) += 1.0;
+    }
+    cur.clear();
+  };
+  for ch in lower.chars() {
+    if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+      flush(&mut cur, &mut map);
+      *map.entry(ch.to_string()).or_insert(0.0) += 1.0;
+    } else if ch.is_alphanumeric() {
+      cur.push(ch);
+    } else {
+      flush(&mut cur, &mut map);
+    }
+  }
+  flush(&mut cur, &mut map);
+  map
+}
+
+pub fn cosine(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
+  let dot: f64 = a.iter().filter_map(|(k, v)| b.get(k).map(|w| v * w)).sum();
+  let na: f64 = a.values().map(|v| v * v).sum::<f64>().sqrt();
+  let nb: f64 = b.values().map(|v| v * v).sum::<f64>().sqrt();
+  if na == 0.0 || nb == 0.0 {
+    0.0
+  } else {
+    dot / (na * nb)
+  }
+}
+
+// ---------- 模板 ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateNode {
+  pub key: String,
+  pub title: String,
+  pub kind: String,
+  pub prompt: String,
+  pub depends_on: Vec<String>,
+}
+
+pub fn builtin_templates() -> Vec<(String, Vec<TemplateNode>)> {
+  let n = |key: &str, title: &str, kind: &str, prompt: &str, deps: &[&str]| TemplateNode {
+    key: key.into(),
+    title: title.into(),
+    kind: kind.into(),
+    prompt: prompt.into(),
+    depends_on: deps.iter().map(|s| s.to_string()).collect(),
+  };
+  vec![
+    (
+      "peer".into(),
+      vec![
+        n("plan", "计划", "task", "为目标制定分析计划，列出关键问题与证据需求。", &[]),
+        n("execute", "执行分析", "task", "按计划收集证据并完成分析，标注来源。", &["plan"]),
+        n("express", "表达", "task", "把分析写成结构化报告，结论先行。", &["execute"]),
+        n("review", "评审", "verify", "独立评审报告：证据是否支撑结论，有无遗漏。", &["express"]),
+      ],
+    ),
+    (
+      "doe".into(),
+      vec![
+        n("mine", "数据挖掘", "task", "围绕目标挖掘数据与事实，区分事实与推测。", &[]),
+        n("opinion", "观点注入", "task", "注入领域专家观点与反方意见。", &["mine"]),
+        n("express", "表达", "task", "综合成结论与建议。", &["opinion"]),
+      ],
+    ),
+    (
+      "sop".into(),
+      vec![
+        n("pm", "产品经理", "task", "写需求与验收标准。", &[]),
+        n("arch", "架构师", "task", "基于需求做技术设计。", &["pm"]),
+        n("dev", "开发", "task", "按设计实现。", &["arch"]),
+        n("qa", "评审", "verify", "按验收标准评审实现。", &["dev"]),
+      ],
+    ),
+    (
+      "ppt".into(),
+      vec![
+        n("outline", "大纲", "task", "生成 PPT 大纲，每页一个论点。", &[]),
+        n("approve", "确认大纲", "approval", "人工确认大纲后继续。", &["outline"]),
+        n("research", "并行调研", "task", "为每页补充证据与数据。", &["approve"]),
+        n("slides", "逐页生成", "task", "逐页生成标题、正文与配图说明。", &["research"]),
+        n("check", "检查", "verify", "检查逻辑、数据一致性与错别字。", &["slides"]),
+      ],
+    ),
+  ]
+}
+
+// ---------- 命令 ----------
+
+#[tauri::command]
+pub fn agentos_health(app: AppHandle) -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    let goals: i64 = s
+      .conn
+      .query_row("SELECT COUNT(*) FROM goals", [], |r| r.get(0))
+      .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({"ok": true, "goals": goals, "version": "stage0-4"}))
+  })
+}
+
+#[tauri::command]
+pub fn agentos_create_goal(
+  app: AppHandle,
+  title: String,
+  input: String,
+  template: String,
+  budget_limit: f64,
+) -> Result<Goal, String> {
+  with_store(&app, |s| {
+    let goal = Goal {
+      id: uuid::Uuid::new_v4().to_string(),
+      title,
+      input,
+      template: template.clone(),
+      status: "planned".into(),
+      budget_limit,
+      budget_spent: 0.0,
+      created_at_ms: now_ms(),
+    };
+    s.conn
+      .execute(
+        "INSERT INTO goals VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![goal.id, goal.title, goal.input, goal.template, goal.status,
+                goal.budget_limit, goal.budget_spent, goal.created_at_ms],
+      )
+      .map_err(|e| e.to_string())?;
+    // 模板展开为任务图
+    if let Some((_, tnodes)) = builtin_templates().into_iter().find(|(k, _)| *k == template) {
+      let ids: HashMap<String, String> = tnodes
+        .iter()
+        .map(|t| (t.key.clone(), uuid::Uuid::new_v4().to_string()))
+        .collect();
+      for t in &tnodes {
+        let deps: Vec<String> = t.depends_on.iter().filter_map(|d| ids.get(d).cloned()).collect();
+        s.conn
+          .execute(
+            "INSERT INTO task_nodes VALUES(?1,?2,?3,?4,?5,'','',?6,'pending',0,2,'',0)",
+            params![ids[&t.key], goal.id, t.title, t.kind,
+                    format!("{}\n\n目标：{}", t.prompt, goal.input),
+                    serde_json::to_string(&deps).unwrap()],
+          )
+          .map_err(|e| e.to_string())?;
+      }
+    }
+    s.append_event(&goal.id, "goal.created", &goal.title)?;
+    Ok(goal)
+  })
+}
+
+fn load_nodes(s: &Store, goal_id: &str) -> Result<Vec<TaskNode>, String> {
+  let mut stmt = s
+    .conn
+    .prepare("SELECT id,goal_id,title,kind,prompt,provider_id,account_uuid,depends_on,status,retries,max_retries,output,cost FROM task_nodes WHERE goal_id=?1")
+    .map_err(|e| e.to_string())?;
+  let rows = stmt
+    .query_map(params![goal_id], |r| {
+      let deps: String = r.get(7)?;
+      Ok(TaskNode {
+        id: r.get(0)?,
+        goal_id: r.get(1)?,
+        title: r.get(2)?,
+        kind: r.get(3)?,
+        prompt: r.get(4)?,
+        provider_id: r.get(5)?,
+        account_uuid: r.get(6)?,
+        depends_on: serde_json::from_str(&deps).unwrap_or_default(),
+        status: r.get(8)?,
+        retries: r.get(9)?,
+        max_retries: r.get(10)?,
+        output: r.get(11)?,
+        cost: r.get(12)?,
+      })
+    })
+    .map_err(|e| e.to_string())?;
+  rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn agentos_list_goals(app: AppHandle) -> Result<Vec<Goal>, String> {
+  with_store(&app, |s| {
+    let mut stmt = s
+      .conn
+      .prepare("SELECT id,title,input,template,status,budget_limit,budget_spent,created_at_ms FROM goals ORDER BY created_at_ms DESC")
+      .map_err(|e| e.to_string())?;
+    let rows = stmt
+      .query_map([], |r| {
+        Ok(Goal {
+          id: r.get(0)?,
+          title: r.get(1)?,
+          input: r.get(2)?,
+          template: r.get(3)?,
+          status: r.get(4)?,
+          budget_limit: r.get(5)?,
+          budget_spent: r.get(6)?,
+          created_at_ms: r.get(7)?,
+        })
+      })
+      .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+  })
+}
+
+#[tauri::command]
+pub fn agentos_list_nodes(app: AppHandle, goal_id: String) -> Result<Vec<TaskNode>, String> {
+  with_store(&app, |s| load_nodes(s, &goal_id))
+}
+
+#[tauri::command]
+pub fn agentos_list_events(
+  app: AppHandle,
+  goal_id: String,
+  after_seq: i64,
+) -> Result<Vec<Event>, String> {
+  with_store(&app, |s| s.list_events(&goal_id, after_seq))
+}
+
+#[tauri::command]
+pub fn agentos_assign_node(
+  app: AppHandle,
+  node_id: String,
+  provider_id: String,
+  account_uuid: String,
+) -> Result<(), String> {
+  with_store(&app, |s| {
+    s.conn
+      .execute(
+        "UPDATE task_nodes SET provider_id=?1, account_uuid=?2 WHERE id=?3",
+        params![provider_id, account_uuid, node_id],
+      )
+      .map_err(|e| e.to_string())?;
+    Ok(())
+  })
+}
+
+/// 推进调度：预算熔断检查 → ready 节点中审批类挂起、其余标 running 并返回待派发清单。
+/// 真正派发由前端/执行器调用既有单聊通道后回填 agentos_complete_node。
+#[tauri::command]
+pub fn agentos_advance(app: AppHandle, goal_id: String) -> Result<Vec<TaskNode>, String> {
+  with_store(&app, |s| {
+    let goal = agentos_list_goals_inner(s)?
+      .into_iter()
+      .find(|g| g.id == goal_id)
+      .ok_or("goal 不存在")?;
+    if budget_exceeded(&goal) {
+      s.conn
+        .execute("UPDATE goals SET status='paused' WHERE id=?1", params![goal_id])
+        .map_err(|e| e.to_string())?;
+      s.append_event(&goal_id, "goal.budget_paused", "预算熔断")?;
+      return Ok(vec![]);
+    }
+    let nodes = load_nodes(s, &goal_id)?;
+    let ready = ready_node_ids(&nodes)?;
+    let mut dispatch = vec![];
+    for id in ready {
+      let node = nodes.iter().find(|n| n.id == id).unwrap().clone();
+      if node.kind == "approval" {
+        s.conn
+          .execute(
+            "UPDATE task_nodes SET status='awaiting_approval' WHERE id=?1",
+            params![id],
+          )
+          .map_err(|e| e.to_string())?;
+        s.append_event(&goal_id, "node.awaiting_approval", &node.title)?;
+      } else {
+        s.conn
+          .execute("UPDATE task_nodes SET status='running' WHERE id=?1", params![id])
+          .map_err(|e| e.to_string())?;
+        s.append_event(&goal_id, "node.started", &node.title)?;
+        dispatch.push(node);
+      }
+    }
+    if dispatch.is_empty() {
+      let all_done = load_nodes(s, &goal_id)?.iter().all(|n| n.status == "done");
+      if all_done {
+        s.conn
+          .execute("UPDATE goals SET status='done' WHERE id=?1", params![goal_id])
+          .map_err(|e| e.to_string())?;
+        s.append_event(&goal_id, "goal.done", "")?;
+      }
+    }
+    Ok(dispatch)
+  })
+}
+
+fn agentos_list_goals_inner(s: &Store) -> Result<Vec<Goal>, String> {
+  let mut stmt = s
+    .conn
+    .prepare("SELECT id,title,input,template,status,budget_limit,budget_spent,created_at_ms FROM goals")
+    .map_err(|e| e.to_string())?;
+  let rows = stmt
+    .query_map([], |r| {
+      Ok(Goal {
+        id: r.get(0)?, title: r.get(1)?, input: r.get(2)?, template: r.get(3)?,
+        status: r.get(4)?, budget_limit: r.get(5)?, budget_spent: r.get(6)?,
+        created_at_ms: r.get(7)?,
+      })
+    })
+    .map_err(|e| e.to_string())?;
+  rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn agentos_complete_node(
+  app: AppHandle,
+  node_id: String,
+  output: String,
+  cost: f64,
+  passed: bool,
+) -> Result<String, String> {
+  with_store(&app, |s| {
+    let (goal_id, kind, retries, max_retries): (String, String, i64, i64) = s
+      .conn
+      .query_row(
+        "SELECT goal_id,kind,retries,max_retries FROM task_nodes WHERE id=?1",
+        params![node_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+      )
+      .map_err(|e| e.to_string())?;
+    if kind == "verify" && !passed && retries < max_retries {
+      // 验证不通过：本节点与上游依赖节点返工
+      s.conn
+        .execute(
+          "UPDATE task_nodes SET status='pending', retries=retries+1 WHERE id=?1",
+          params![node_id],
+        )
+        .map_err(|e| e.to_string())?;
+      s.append_event(&goal_id, "node.rework", &output)?;
+      return Ok("rework".into());
+    }
+    let status = if passed { "done" } else { "failed" };
+    s.conn
+      .execute(
+        "UPDATE task_nodes SET status=?1, output=?2, cost=?3 WHERE id=?4",
+        params![status, output, cost, node_id],
+      )
+      .map_err(|e| e.to_string())?;
+    s.conn
+      .execute(
+        "UPDATE goals SET budget_spent=budget_spent+?1 WHERE id=?2",
+        params![cost, goal_id],
+      )
+      .map_err(|e| e.to_string())?;
+    s.conn
+      .execute(
+        "INSERT INTO artifacts VALUES(?1,?2,?3,?4,?5,?6)",
+        params![uuid::Uuid::new_v4().to_string(), goal_id, node_id, "output", output, now_ms()],
+      )
+      .map_err(|e| e.to_string())?;
+    s.append_event(&goal_id, &format!("node.{status}"), &output)?;
+    Ok(status.into())
+  })
+}
+
+#[tauri::command]
+pub fn agentos_approve_node(app: AppHandle, node_id: String, approved: bool) -> Result<(), String> {
+  with_store(&app, |s| {
+    let goal_id: String = s
+      .conn
+      .query_row("SELECT goal_id FROM task_nodes WHERE id=?1", params![node_id], |r| r.get(0))
+      .map_err(|e| e.to_string())?;
+    let status = if approved { "done" } else { "failed" };
+    s.conn
+      .execute("UPDATE task_nodes SET status=?1 WHERE id=?2", params![status, node_id])
+      .map_err(|e| e.to_string())?;
+    s.append_event(&goal_id, &format!("node.{status}"), "approval")?;
+    Ok(())
+  })
+}
+
+#[tauri::command]
+pub fn agentos_templates() -> Vec<String> {
+  builtin_templates().into_iter().map(|(k, _)| k).collect()
+}
+
+// ---------- 知识库 ----------
+
+#[tauri::command]
+pub fn agentos_kb_add(
+  app: AppHandle,
+  collection: String,
+  name: String,
+  content: String,
+) -> Result<usize, String> {
+  with_store(&app, |s| {
+    let doc_id = uuid::Uuid::new_v4().to_string();
+    s.conn
+      .execute(
+        "INSERT INTO kb_docs VALUES(?1,?2,?3,?4,?5)",
+        params![doc_id, collection, name, content, now_ms()],
+      )
+      .map_err(|e| e.to_string())?;
+    let chunks = chunk_text(&content, 800);
+    for (i, chunk) in chunks.iter().enumerate() {
+      let terms = serde_json::to_string(&term_freq(chunk)).unwrap();
+      s.conn
+        .execute(
+          "INSERT INTO kb_chunks VALUES(?1,?2,?3,?4,?5)",
+          params![uuid::Uuid::new_v4().to_string(), doc_id, i as i64, chunk, terms],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(chunks.len())
+  })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KbHit {
+  pub doc_name: String,
+  pub text: String,
+  pub score: f64,
+}
+
+#[tauri::command]
+pub fn agentos_kb_search(
+  app: AppHandle,
+  collection: String,
+  query: String,
+  top_k: usize,
+) -> Result<Vec<KbHit>, String> {
+  with_store(&app, |s| {
+    let q = term_freq(&query);
+    let mut stmt = s
+      .conn
+      .prepare(
+        "SELECT d.name, c.text, c.terms FROM kb_chunks c JOIN kb_docs d ON d.id=c.doc_id
+         WHERE (?1='' OR d.collection=?1)",
+      )
+      .map_err(|e| e.to_string())?;
+    let rows = stmt
+      .query_map(params![collection], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+      })
+      .map_err(|e| e.to_string())?;
+    let mut hits: Vec<KbHit> = vec![];
+    for row in rows {
+      let (name, text, terms) = row.map_err(|e| e.to_string())?;
+      let tf: HashMap<String, f64> = serde_json::from_str(&terms).unwrap_or_default();
+      let score = cosine(&q, &tf);
+      if score > 0.0 {
+        hits.push(KbHit { doc_name: name, text, score });
+      }
+    }
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.truncate(top_k.max(1));
+    Ok(hits)
+  })
+}
+
+// ---------- 定时 ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Schedule {
+  pub id: String,
+  pub name: String,
+  pub cron: String,
+  pub template: String,
+  pub input: String,
+  pub enabled: bool,
+  pub next_run_ms: i64,
+  pub missed_policy: String,
+}
+
+#[tauri::command]
+pub fn agentos_schedule_add(
+  app: AppHandle,
+  name: String,
+  cron: String,
+  template: String,
+  input: String,
+  missed_policy: String,
+) -> Result<Schedule, String> {
+  let next = next_cron_ms(&cron, now_ms())?;
+  with_store(&app, |s| {
+    let sch = Schedule {
+      id: uuid::Uuid::new_v4().to_string(),
+      name,
+      cron,
+      template,
+      input,
+      enabled: true,
+      next_run_ms: next,
+      missed_policy,
+    };
+    s.conn
+      .execute(
+        "INSERT INTO schedules VALUES(?1,?2,?3,?4,?5,1,0,?6,?7)",
+        params![sch.id, sch.name, sch.cron, sch.template, sch.input, sch.next_run_ms, sch.missed_policy],
+      )
+      .map_err(|e| e.to_string())?;
+    Ok(sch)
+  })
+}
+
+/// 返回到期定时并推进 next_run；前端/后台轮询调用后创建 Goal。
+#[tauri::command]
+pub fn agentos_schedule_due(app: AppHandle) -> Result<Vec<Schedule>, String> {
+  with_store(&app, |s| {
+    let now = now_ms();
+    let mut stmt = s
+      .conn
+      .prepare("SELECT id,name,cron,template,input,next_run_ms,missed_policy FROM schedules WHERE enabled=1 AND next_run_ms<=?1")
+      .map_err(|e| e.to_string())?;
+    let rows = stmt
+      .query_map(params![now], |r| {
+        Ok(Schedule {
+          id: r.get(0)?, name: r.get(1)?, cron: r.get(2)?, template: r.get(3)?,
+          input: r.get(4)?, enabled: true, next_run_ms: r.get(5)?, missed_policy: r.get(6)?,
+        })
+      })
+      .map_err(|e| e.to_string())?;
+    let due: Vec<Schedule> = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    for sch in &due {
+      let next = next_cron_ms(&sch.cron, now)?;
+      s.conn
+        .execute(
+          "UPDATE schedules SET last_run_ms=?1, next_run_ms=?2 WHERE id=?3",
+          params![now, next, sch.id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(due)
+  })
+}
+
+#[tauri::command]
+pub fn agentos_stats(app: AppHandle, goal_id: String) -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    let nodes = load_nodes(s, &goal_id)?;
+    let events = s.list_events(&goal_id, 0)?;
+    let done = nodes.iter().filter(|n| n.status == "done").count();
+    let cost: f64 = nodes.iter().map(|n| n.cost).sum();
+    Ok(serde_json::json!({
+      "nodes": nodes.len(), "done": done, "events": events.len(), "cost": cost
+    }))
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn node(id: &str, status: &str, deps: &[&str]) -> TaskNode {
+    TaskNode {
+      id: id.into(), goal_id: "g".into(), title: id.into(), kind: "task".into(),
+      prompt: "".into(), provider_id: "".into(), account_uuid: "".into(),
+      depends_on: deps.iter().map(|s| s.to_string()).collect(),
+      status: status.into(), retries: 0, max_retries: 2, output: "".into(), cost: 0.0,
+    }
+  }
+
+  #[test]
+  fn ready_respects_dependencies() {
+    let nodes = vec![node("a", "done", &[]), node("b", "pending", &["a"]), node("c", "pending", &["b"])];
+    assert_eq!(ready_node_ids(&nodes).unwrap(), vec!["b".to_string()]);
+  }
+
+  #[test]
+  fn cycle_detected() {
+    let nodes = vec![node("a", "pending", &["b"]), node("b", "pending", &["a"])];
+    assert!(ready_node_ids(&nodes).is_err());
+  }
+
+  #[test]
+  fn cron_next_daily() {
+    // 2026-12-23T00:00:00Z
+    let from = 1_767_225_600_000i64;
+    let next = next_cron_ms("0 9 * * *", from).unwrap();
+    assert_eq!(next, from + 9 * 3_600_000);
+    assert!(next_cron_ms("bad", from).is_err());
+  }
+
+  #[test]
+  fn kb_cosine_ranks_relevant_first() {
+    let q = term_freq("新能源 行业 机会");
+    let a = term_freq("新能源汽车行业机会与风险分析");
+    let b = term_freq("今天天气晴朗适合散步");
+    assert!(cosine(&q, &a) > cosine(&q, &b));
+  }
+
+  #[test]
+  fn store_event_ledger_sequences() {
+    let s = Store::open_memory().unwrap();
+    s.append_event("g1", "goal.created", "").unwrap();
+    let ev = s.append_event("g1", "node.started", "").unwrap();
+    assert_eq!(ev.seq, 2);
+    assert_eq!(s.list_events("g1", 1).unwrap().len(), 1);
+  }
+
+  #[test]
+  fn templates_expandable() {
+    let t = builtin_templates();
+    assert_eq!(t.len(), 4);
+    assert!(t.iter().any(|(k, _)| k == "peer"));
+  }
+}
