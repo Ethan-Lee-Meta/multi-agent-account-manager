@@ -1,5 +1,6 @@
 //! AgentOS 编排层（阶段0-4）：任务图、事件账本、预算/审批/验证/模板、
 //! 知识库、定时触发。只新增模块，不改 protocol_* 登录实现。
+pub mod canvas;
 pub mod extra;
 pub mod store;
 

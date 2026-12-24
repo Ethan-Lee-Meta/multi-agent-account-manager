@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import { renderAgentosTab } from "./agentos";
+import { renderCanvasTab } from "./canvas";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -7489,6 +7490,8 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
     bodyHtml = renderDesktopContactsTab(state, provider, desktopSearchQuery);
   } else if (desktopTab === "agentos") {
     bodyHtml = renderAgentosTab();
+  } else if (desktopTab === "canvas") {
+    bodyHtml = renderCanvasTab();
   } else if (desktopTab === "notes") {
     bodyHtml = renderDesktopNotesTab(state, desktopSearchQuery);
   } else {

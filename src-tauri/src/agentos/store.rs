@@ -104,7 +104,25 @@ impl Store {
          CREATE TABLE IF NOT EXISTS agentos_settings(
            key TEXT PRIMARY KEY, value TEXT);
          CREATE TABLE IF NOT EXISTS kb_vectors(
-           chunk_id TEXT PRIMARY KEY, model TEXT, vector TEXT);",
+           chunk_id TEXT PRIMARY KEY, model TEXT, vector TEXT);
+         CREATE TABLE IF NOT EXISTS canvas_projects(
+           id TEXT PRIMARY KEY, title TEXT, template TEXT,
+           budget_limit REAL, budget_spent REAL, viewport TEXT,
+           created_at_ms INTEGER, updated_at_ms INTEGER);
+         CREATE TABLE IF NOT EXISTS canvas_nodes(
+           id TEXT PRIMARY KEY, project_id TEXT, kind TEXT, title TEXT,
+           prompt TEXT, x REAL, y REAL, status TEXT, output TEXT,
+           candidates TEXT, selected INTEGER, provider_id TEXT,
+           account_uuid TEXT, retries INTEGER, max_retries INTEGER,
+           cost REAL, config TEXT);
+         CREATE TABLE IF NOT EXISTS canvas_edges(
+           id TEXT PRIMARY KEY, project_id TEXT, from_id TEXT, to_id TEXT);
+         CREATE TABLE IF NOT EXISTS canvas_runs(
+           id TEXT PRIMARY KEY, project_id TEXT, status TEXT,
+           started_at_ms INTEGER, finished_at_ms INTEGER, note TEXT);
+         CREATE TABLE IF NOT EXISTS canvas_materials(
+           id TEXT PRIMARY KEY, project_id TEXT, node_id TEXT, kind TEXT,
+           name TEXT, content TEXT, created_at_ms INTEGER);",
       )
       .map_err(|e| e.to_string())
   }
