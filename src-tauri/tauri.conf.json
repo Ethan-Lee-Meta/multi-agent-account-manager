@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "叠号",
-  "version": "0.9.13",
+  "productName": "AgentOS",
+  "version": "0.9.14",
   "identifier": "com.ldjx.accountmanager",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "node scripts/gen-agentos-icon.mjs && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -17,7 +17,7 @@
   },
   "bundle": {
     "active": true,
-    "shortDescription": "AI 助手账号切换器",
+    "shortDescription": "AgentOS 多智能体编排（基于叠号）",
     "targets": ["dmg", "nsis"],
     "macOS": {
       "minimumSystemVersion": "13.0"
