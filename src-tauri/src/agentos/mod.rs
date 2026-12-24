@@ -1,5 +1,6 @@
 //! AgentOS 编排层（阶段0-4）：任务图、事件账本、预算/审批/验证/模板、
 //! 知识库、定时触发。只新增模块，不改 protocol_* 登录实现。
+pub mod extra;
 pub mod store;
 
 use rusqlite::params;
@@ -11,7 +12,7 @@ use tauri::{AppHandle, Manager};
 
 static STORE: OnceLock<Mutex<Option<Store>>> = OnceLock::new();
 
-fn with_store<T>(app: &AppHandle, f: impl FnOnce(&Store) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_store<T>(app: &AppHandle, f: impl FnOnce(&Store) -> Result<T, String>) -> Result<T, String> {
   let cell = STORE.get_or_init(|| Mutex::new(None));
   let mut guard = cell.lock().map_err(|_| "agentos store lock poisoned".to_string())?;
   if guard.is_none() {
@@ -294,7 +295,7 @@ pub fn agentos_create_goal(
   })
 }
 
-fn load_nodes(s: &Store, goal_id: &str) -> Result<Vec<TaskNode>, String> {
+pub(crate) fn load_nodes(s: &Store, goal_id: &str) -> Result<Vec<TaskNode>, String> {
   let mut stmt = s
     .conn
     .prepare("SELECT id,goal_id,title,kind,prompt,provider_id,account_uuid,depends_on,status,retries,max_retries,output,cost FROM task_nodes WHERE goal_id=?1")

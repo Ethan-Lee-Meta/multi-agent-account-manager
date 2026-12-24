@@ -3,17 +3,26 @@ import { invoke } from "@tauri-apps/api/core";
 
 type Goal = { id: string; title: string; template: string; status: string;
   budgetLimit: number; budgetSpent: number };
-type Node = { id: string; title: string; kind: string; status: string };
+type Node = { id: string; title: string; kind: string; status: string;
+  providerId: string; accountUuid: string; output: string };
+type DispatchItem = { nodeId: string; title: string; kind: string;
+  providerId: string; accountUuid: string; prompt: string };
+type KbDoc = { id: string; collection: string; name: string; chunks: number };
+type KbHit = { docName: string; text: string; score: number };
 
 let goals: Goal[] = [];
 let selected = "";
 let nodes: Node[] = [];
 let message = "";
+let kbDocs: KbDoc[] = [];
+let kbHits: KbHit[] = [];
+let dispatching = false;
 
 async function refresh(): Promise<void> {
   try {
     goals = await invoke<Goal[]>("agentos_list_goals");
     if (selected) nodes = await invoke<Node[]>("agentos_list_nodes", { goalId: selected });
+    kbDocs = await invoke<KbDoc[]>("agentos_kb_list").catch(() => []);
   } catch (e) {
     message = `AgentOS 后端不可用：${String(e)}`;
   }
@@ -46,16 +55,107 @@ function panelHtml(): string {
         <input id="agentos-budget" type="number" value="10" min="0" />
         <button id="agentos-create">创建目标（展开任务图）</button>
         <button id="agentos-advance">推进调度</button>
+        <input id="agentos-provider" placeholder="派发 providerId（如 doubao/chatgpt）" />
+        <input id="agentos-account" placeholder="派发账号 uuid（已登录账号）" />
+        <label><input id="agentos-usekb" type="checkbox" checked /> 派发时注入知识库引用</label>
+        <button id="agentos-dispatch" ${dispatching ? "disabled" : ""}>派发到已登录账号并自动回填</button>
+        <button id="agentos-resume">额度重置后续跑（追加预算 10）</button>
         <button id="agentos-refresh">刷新</button>
       </div>
       <div>${goalRows || "暂无目标"}</div>
       <div>${nodeRows}</div>
+      <hr/>
+      <strong>知识库</strong>
+      <div style="display:grid;gap:6px">
+        <input id="agentos-kb-file" placeholder="导入文件路径（pdf/docx/xlsx/md/txt）" />
+        <button id="agentos-kb-import-file">导入文件</button>
+        <input id="agentos-kb-url" placeholder="导入网页 URL" />
+        <button id="agentos-kb-import-url">导入网页</button>
+        <input id="agentos-kb-query" placeholder="检索问题" />
+        <button id="agentos-kb-search">检索（向量优先，词频回退）</button>
+        <input id="agentos-emb-base" placeholder="Embedding Base URL（API 或本地 Ollama）" />
+        <input id="agentos-emb-model" placeholder="Embedding 模型名" />
+        <input id="agentos-emb-key" type="password" placeholder="Embedding API Key（本地可空）" />
+        <button id="agentos-emb-save">保存 Embedding 配置并重建索引</button>
+      </div>
+      <div>${kbDocs.map((d) => `<div>《${esc(d.name)}》${d.chunks} 块</div>`).join("") || "暂无文档"}</div>
+      <div>${kbHits.map((h, i) => `<div>[${i + 1}] 《${esc(h.docName)}》${esc(h.text.slice(0, 200))}…（${h.score.toFixed(3)}）</div>`).join("")}</div>
+      <hr/>
+      <strong>Webhook / 触发 / 加密备份</strong>
+      <div style="display:grid;gap:6px">
+        <input id="agentos-wh-token" type="password" placeholder="Webhook token（127.0.0.1:18787）" />
+        <button id="agentos-wh-start">保存并启动 Webhook</button>
+        <input id="agentos-trigger-kw" placeholder="微信触发关键词（如 #目标）" />
+        <button id="agentos-trigger-save">保存触发关键词</button>
+        <input id="agentos-enc-path" placeholder="要加密备份的文件路径（可选，默认关）" />
+        <input id="agentos-enc-pass" type="password" placeholder="加密口令（至少 8 位）" />
+        <button id="agentos-enc-run">生成加密备份（不改原文件）</button>
+      </div>
     </div>`;
 }
 
 export function renderAgentosTab(): string {
   void refresh();
   return `<div id="agentos-panel">${panelHtml()}</div>`;
+}
+
+
+type SnapMsg = { role: string; content: string; status: string; createdAtMs: number };
+type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[] };
+
+async function waitReply(providerId: string, uuid: string, sinceMs: number): Promise<string> {
+  // 轮询快照，等该账号出现新的 assistant 完成消息（流式自动回填）。
+  for (let i = 0; i < 120; i++) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const snap = await invoke<Snap>("get_manager_state").catch(() => null);
+    const chat = snap?.cueDirectChats?.find(
+      (c) => (c.providerId ?? "") === providerId && c.accountUuid === uuid);
+    const msg = chat?.messages.filter(
+      (m) => m.role === "assistant" && m.createdAtMs >= sinceMs && m.content.trim())
+      .pop();
+    if (msg && !["streaming", "pending", "sending"].includes(msg.status)) return msg.content;
+  }
+  throw new Error("等待账号回复超时（6 分钟），节点保持 running 可手动回填");
+}
+
+async function dispatchAll(): Promise<void> {
+  if (!selected || dispatching) return;
+  dispatching = true;
+  try {
+    const providerId = (document.getElementById("agentos-provider") as HTMLInputElement)?.value.trim();
+    const accountUuid = (document.getElementById("agentos-account") as HTMLInputElement)?.value.trim();
+    const useKb = (document.getElementById("agentos-usekb") as HTMLInputElement)?.checked ?? true;
+    // 未指派的节点统一指派到界面填写的已登录账号
+    for (const n of nodes) {
+      if (providerId && accountUuid && !n.accountUuid) {
+        await invoke("agentos_assign_node", { nodeId: n.id, providerId, accountUuid });
+      }
+    }
+    for (let round = 0; round < 20; round++) {
+      const items = await invoke<DispatchItem[]>("agentos_dispatch_plan",
+        { goalId: selected, useKb });
+      if (items.length === 0) break;
+      await Promise.all(items.map(async (item) => {
+        const pid = item.providerId || providerId;
+        const uuid = item.accountUuid || accountUuid;
+        if (!pid || !uuid) throw new Error(`节点「${item.title}」未指派账号`);
+        const since = Date.now();
+        await invoke("send_direct_message",
+          { providerId: pid, uuid, content: item.prompt, attachments: undefined });
+        const reply = await waitReply(pid, uuid, since);
+        const passed = item.kind !== "verify" || /通过|pass/i.test(reply);
+        await invoke("agentos_complete_node",
+          { nodeId: item.nodeId, output: reply, cost: 0, passed });
+      }));
+      await refresh();
+    }
+    message = "派发完成（真实账号回填已执行；如回复未回填请看节点状态）";
+  } catch (e) {
+    message = `派发中断：${String(e)}`;
+  } finally {
+    dispatching = false;
+    await refresh();
+  }
 }
 
 document.addEventListener("click", (ev) => {
@@ -78,5 +178,59 @@ document.addEventListener("click", (ev) => {
   const approveId = t.dataset.agentosApprove;
   if (approveId) {
     void invoke("agentos_approve_node", { nodeId: approveId, approved: true }).then(refresh);
+  }
+
+  if (t.id === "agentos-dispatch") void dispatchAll();
+  if (t.id === "agentos-resume") {
+    void invoke("agentos_resume_paused", { budgetTopup: 10 })
+      .then((n) => { message = `已恢复 ${n} 个暂停目标`; return refresh(); });
+  }
+  if (t.id === "agentos-kb-import-file") {
+    const path = (document.getElementById("agentos-kb-file") as HTMLInputElement)?.value.trim();
+    if (path) void invoke("agentos_kb_import_file", { collection: "", path })
+      .then((n) => { message = `已导入 ${n} 块`; return refresh(); })
+      .catch((e) => { message = String(e); void refresh(); });
+  }
+  if (t.id === "agentos-kb-import-url") {
+    const url = (document.getElementById("agentos-kb-url") as HTMLInputElement)?.value.trim();
+    if (url) void invoke("agentos_kb_import_url", { collection: "", url })
+      .then((n) => { message = `已导入 ${n} 块`; return refresh(); })
+      .catch((e) => { message = String(e); void refresh(); });
+  }
+  if (t.id === "agentos-kb-search") {
+    const query = (document.getElementById("agentos-kb-query") as HTMLInputElement)?.value.trim();
+    if (query) void invoke<KbHit[]>("agentos_kb_search_smart",
+      { collection: "", query, topK: 5 })
+      .then((hits) => { kbHits = hits; return refresh(); });
+  }
+  if (t.id === "agentos-emb-save") {
+    const baseUrl = (document.getElementById("agentos-emb-base") as HTMLInputElement)?.value.trim();
+    const model = (document.getElementById("agentos-emb-model") as HTMLInputElement)?.value.trim();
+    const apiKey = (document.getElementById("agentos-emb-key") as HTMLInputElement)?.value;
+    const provider = baseUrl?.includes("localhost") || baseUrl?.includes("127.0.0.1") ? "local" : "api";
+    void invoke("agentos_embedding_set",
+      { config: { provider, baseUrl, apiKey, model } })
+      .then(() => invoke("agentos_kb_reindex"))
+      .then((n) => { message = `向量索引重建完成：${n} 块`; return refresh(); })
+      .catch((e) => { message = String(e); void refresh(); });
+  }
+  if (t.id === "agentos-wh-start") {
+    const token = (document.getElementById("agentos-wh-token") as HTMLInputElement)?.value;
+    if (token) void invoke("agentos_webhook_config", { port: 18787, token })
+      .then(() => invoke("agentos_webhook_start"))
+      .then((r) => { message = `Webhook: ${r}`; return refresh(); })
+      .catch((e) => { message = String(e); void refresh(); });
+  }
+  if (t.id === "agentos-trigger-save") {
+    const keyword = (document.getElementById("agentos-trigger-kw") as HTMLInputElement)?.value.trim();
+    if (keyword) void invoke("agentos_trigger_config", { keyword, template: "peer" })
+      .then(() => { message = "触发关键词已保存"; return refresh(); });
+  }
+  if (t.id === "agentos-enc-run") {
+    const path = (document.getElementById("agentos-enc-path") as HTMLInputElement)?.value.trim();
+    const passphrase = (document.getElementById("agentos-enc-pass") as HTMLInputElement)?.value;
+    if (path && passphrase) void invoke("agentos_encrypt_backup", { path, passphrase })
+      .then((out) => { message = `加密备份已生成：${out}`; return refresh(); })
+      .catch((e) => { message = String(e); void refresh(); });
   }
 });

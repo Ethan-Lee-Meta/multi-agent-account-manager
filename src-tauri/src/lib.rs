@@ -4590,6 +4590,23 @@ pub fn run() {
       agentos::agentos_schedule_add,
       agentos::agentos_schedule_due,
       agentos::agentos_stats,
+      agentos::extra::agentos_embedding_get,
+      agentos::extra::agentos_embedding_set,
+      agentos::extra::agentos_kb_reindex,
+      agentos::extra::agentos_kb_search_smart,
+      agentos::extra::agentos_kb_context,
+      agentos::extra::agentos_kb_import_file,
+      agentos::extra::agentos_kb_import_url,
+      agentos::extra::agentos_kb_list,
+      agentos::extra::agentos_dispatch_plan,
+      agentos::extra::agentos_webhook_config,
+      agentos::extra::agentos_webhook_start,
+      agentos::extra::agentos_webhook_stop,
+      agentos::extra::agentos_trigger_config,
+      agentos::extra::agentos_trigger_match,
+      agentos::extra::agentos_resume_paused,
+      agentos::extra::agentos_encrypt_backup,
+      agentos::extra::agentos_decrypt_restore,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

@@ -61,6 +61,7 @@ impl Store {
       std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let store = Store { conn };
     store.migrate()?;
     Ok(store)
@@ -99,7 +100,11 @@ impl Store {
          CREATE TABLE IF NOT EXISTS schedules(
            id TEXT PRIMARY KEY, name TEXT, cron TEXT, template TEXT, input TEXT,
            enabled INTEGER, last_run_ms INTEGER, next_run_ms INTEGER,
-           missed_policy TEXT);",
+           missed_policy TEXT);
+         CREATE TABLE IF NOT EXISTS agentos_settings(
+           key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE IF NOT EXISTS kb_vectors(
+           chunk_id TEXT PRIMARY KEY, model TEXT, vector TEXT);",
       )
       .map_err(|e| e.to_string())
   }
