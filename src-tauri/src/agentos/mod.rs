@@ -3,6 +3,117 @@
 pub mod canvas;
 pub mod enhance;
 pub mod extra;
+pub mod round5;
+pub mod round6;
+pub mod round7;
+pub mod round8;
+pub mod round9;
+pub mod round10;
+pub mod round11;
+pub mod round12;
+pub mod round13;
+pub mod round14;
+pub mod round15;
+pub mod round16;
+pub mod round17;
+pub mod round18;
+pub mod round19;
+pub mod round20;
+pub mod round21;
+pub mod round22;
+pub mod round23;
+pub mod round24;
+pub mod round25;
+pub mod round26;
+pub mod round27;
+pub mod round28;
+pub mod round29;
+pub mod round30;
+pub mod round31;
+pub mod round32;
+pub mod round33;
+pub mod round34;
+pub mod round35;
+pub mod round36;
+pub mod round37;
+pub mod round38;
+pub mod round39;
+pub mod round40;
+pub mod round41;
+pub mod round42;
+pub mod round43;
+pub mod round44;
+pub mod round45;
+pub mod round46;
+pub mod round47;
+pub mod round48;
+pub mod round49;
+pub mod round50;
+pub mod round51;
+pub mod round52;
+pub mod round53;
+pub mod round54;
+pub mod round55;
+pub mod round56;
+pub mod round57;
+pub mod round58;
+pub mod round59;
+pub mod round60;
+pub mod round61;
+pub mod round62;
+pub mod round63;
+pub mod round64;
+pub mod round65;
+pub mod round66;
+pub mod round67;
+pub mod round68;
+pub mod round69;
+pub mod round70;
+pub mod round71;
+pub mod round72;
+pub mod round73;
+pub mod round74;
+pub mod round75;
+pub mod round76;
+pub mod round77;
+pub mod round78;
+pub mod round79;
+pub mod round80;
+pub mod round81;
+pub mod round82;
+pub mod round83;
+pub mod round84;
+pub mod round85;
+pub mod round86;
+pub mod round87;
+pub mod round88;
+pub mod round89;
+pub mod round90;
+pub mod round91;
+pub mod round92;
+pub mod round93;
+pub mod round94;
+pub mod round95;
+pub mod round96;
+pub mod round97;
+pub mod round98;
+pub mod round99;
+pub mod round100;
+pub mod round101;
+pub mod round102;
+pub mod round103;
+pub mod round104;
+pub mod round105;
+pub mod round106;
+pub mod round107;
+pub mod round108;
+pub mod round109;
+pub mod round110;
+pub mod round111;
+pub mod round112;
+pub mod round113;
+pub mod round114;
+pub mod round115;
 pub mod store;
 
 use rusqlite::params;
@@ -58,7 +169,9 @@ pub fn ready_node_ids(nodes: &[TaskNode]) -> Result<Vec<String>, String> {
     .filter(|n| n.status == "pending")
     .filter(|n| {
       n.depends_on.iter().all(|d| {
-        by_id.get(d.as_str()).map(|x| x.status == "done").unwrap_or(false)
+        by_id.get(d.as_str())
+          .map(|x| matches!(x.status.as_str(), "done" | "compensated" | "skipped"))
+          .unwrap_or(false)
       })
     })
     .map(|n| n.id.clone())
@@ -246,6 +359,31 @@ pub fn builtin_templates() -> Vec<(String, Vec<TemplateNode>)> {
         n("cand_b", "候选2", "task", "独立完成任务，产出候选2（换一种风格/结构）。", &[]),
         n("cand_c", "候选3", "task", "独立完成任务，产出候选3（简洁版）。", &[]),
         n("judge", "评审打分选优", "verify", "按准确性/完整性/可读性给三个候选打分，选出最优并说明。", &["cand_a", "cand_b", "cand_c"]),
+      ],
+    ),
+    (
+      "intake".into(),
+      vec![
+        n("classify", "问题分类", "classify",
+          "{\"categories\":[{\"name\":\"咨询\",\"keywords\":[\"怎么\",\"如何\",\"请问\"]},{\"name\":\"投诉\",\"keywords\":[\"投诉\",\"退款\",\"故障\"]},{\"name\":\"商机\",\"keywords\":[\"采购\",\"报价\",\"合作\"]}],\"defaultCategory\":\"其他\",\"outputVar\":\"category\"}",
+          &[]),
+        n("extract", "参数提取", "extract",
+          "{\"fields\":[{\"name\":\"主题\",\"required\":false},{\"name\":\"期限\",\"required\":false}],\"outputVar\":\"params\"}",
+          &["classify"]),
+        n("handle", "按类别处理", "task",
+          "按类别「{{category}}」处理该问题，给出答复或下一步动作。提取参数：{{params}}",
+          &["extract"]),
+        n("review", "评审", "verify", "评审处理是否对症、是否遗漏关键信息。", &["handle"]),
+      ],
+    ),
+    (
+      "groupchat".into(),
+      vec![
+        n("host_open", "主持人开场", "task", "你是主持人：提出议题、发言规则与收尾标准，点名第一位成员发言。", &[]),
+        n("member_a", "成员A发言", "task", "你是成员A：基于共享会话历史发表观点，给出证据，并@下一位成员。", &["host_open"]),
+        n("member_b", "成员B发言", "task", "你是成员B：回应上一位成员，补充或反驳并给出证据，并@下一位成员。", &["member_a"]),
+        n("member_c", "成员C发言", "task", "你是成员C：从不同角度补充，指出分歧与待验证点。", &["member_b"]),
+        n("host_close", "主持人汇总", "verify", "你是主持人：汇总共识与分歧，给出结论；讨论充分时以【讨论结束】收尾。", &["member_c"]),
       ],
     ),
     (
@@ -446,7 +584,8 @@ pub fn agentos_advance(app: AppHandle, goal_id: String) -> Result<Vec<TaskNode>,
       }
     }
     if dispatch.is_empty() {
-      let all_done = load_nodes(s, &goal_id)?.iter().all(|n| n.status == "done");
+      let all_done = load_nodes(s, &goal_id)?.iter()
+        .all(|n| matches!(n.status.as_str(), "done" | "compensated" | "skipped"));
       if all_done {
         s.conn
           .execute("UPDATE goals SET status='done' WHERE id=?1", params![goal_id])
@@ -503,6 +642,12 @@ pub fn agentos_complete_node(
       s.append_event(&goal_id, "node.rework", &output)?;
       return Ok("rework".into());
     }
+    // 第十九轮响应前置声明门：通过但缺声明标记→扣留待补声明
+    if passed && round19::declaration_gate_hold(
+      s, &goal_id, &node_id, &output, cost)?
+    {
+      return Ok("declaration_hold".into());
+    }
     let status = if passed { "done" } else { "failed" };
     s.conn
       .execute(
@@ -516,13 +661,18 @@ pub fn agentos_complete_node(
         params![cost, goal_id],
       )
       .map_err(|e| e.to_string())?;
-    s.conn
-      .execute(
-        "INSERT INTO artifacts VALUES(?1,?2,?3,?4,?5,?6)",
-        params![uuid::Uuid::new_v4().to_string(), goal_id, node_id, "output", output, now_ms()],
-      )
-      .map_err(|e| e.to_string())?;
+    // 产物版本化：同节点 output 每次完成生成新版本（不覆盖历史）
+    round7::artifact_save_in_store(s, &goal_id, &node_id, "output", &output,
+      if passed { "节点完成" } else { "节点失败产物" })?;
     s.append_event(&goal_id, &format!("node.{status}"), &output)?;
+    // 第二十轮：溯源凭证自动签发 + 迭代级自动检查点（启用时）
+    if passed {
+      round20::provenance_auto_issue(s, &goal_id, &node_id, &output);
+    }
+    round20::iteration_checkpoint_auto(s, &goal_id, &node_id);
+    // 第十四轮 Transcript 通道：节点完成登记 assistant 消息（启用时）
+    let _ = round14::transcript_append_in_store(
+      s, &goal_id, &node_id, "assistant", &output);
     Ok(status.into())
   })
 }
@@ -636,7 +786,16 @@ pub struct Schedule {
   pub enabled: bool,
   pub next_run_ms: i64,
   pub missed_policy: String,
+  #[serde(default = "default_overlap")]
+  pub overlap_policy: String, // skip|queue|parallel
+  #[serde(default = "default_parallel")]
+  pub parallel_limit: i64,
+  #[serde(default)]
+  pub backfill: bool,
 }
+
+fn default_overlap() -> String { "skip".into() }
+fn default_parallel() -> i64 { 1 }
 
 #[tauri::command]
 pub fn agentos_schedule_add(
@@ -646,8 +805,12 @@ pub fn agentos_schedule_add(
   template: String,
   input: String,
   missed_policy: String,
+  overlap_policy: String,
+  parallel_limit: i64,
+  backfill: bool,
 ) -> Result<Schedule, String> {
   let next = next_cron_ms(&cron, now_ms())?;
+  let overlap_policy = round5::normalize_overlap(&overlap_policy)?;
   with_store(&app, |s| {
     let sch = Schedule {
       id: uuid::Uuid::new_v4().to_string(),
@@ -657,47 +820,30 @@ pub fn agentos_schedule_add(
       input,
       enabled: true,
       next_run_ms: next,
-      missed_policy,
+      missed_policy: if backfill { "backfill".into() } else { missed_policy },
+      overlap_policy,
+      parallel_limit: parallel_limit.clamp(1, 20),
+      backfill,
     };
     s.conn
       .execute(
-        "INSERT INTO schedules VALUES(?1,?2,?3,?4,?5,1,0,?6,?7)",
-        params![sch.id, sch.name, sch.cron, sch.template, sch.input, sch.next_run_ms, sch.missed_policy],
+        "INSERT INTO schedules(id,name,cron,template,input,enabled,last_run_ms,
+           next_run_ms,missed_policy,overlap_policy,parallel_limit,backfill)
+         VALUES(?1,?2,?3,?4,?5,1,0,?6,?7,?8,?9,?10)",
+        params![sch.id, sch.name, sch.cron, sch.template, sch.input,
+                sch.next_run_ms, sch.missed_policy, sch.overlap_policy,
+                sch.parallel_limit, sch.backfill as i64],
       )
       .map_err(|e| e.to_string())?;
     Ok(sch)
   })
 }
 
-/// 返回到期定时并推进 next_run；前端/后台轮询调用后创建 Goal。
+/// due 轮询：按重叠策略/backfill 处理到期定时并创建 Goal，
+/// 决策记 trigger_logs、运行记 schedule_runs。返回本次启动的定时。
 #[tauri::command]
 pub fn agentos_schedule_due(app: AppHandle) -> Result<Vec<Schedule>, String> {
-  with_store(&app, |s| {
-    let now = now_ms();
-    let mut stmt = s
-      .conn
-      .prepare("SELECT id,name,cron,template,input,next_run_ms,missed_policy FROM schedules WHERE enabled=1 AND next_run_ms<=?1")
-      .map_err(|e| e.to_string())?;
-    let rows = stmt
-      .query_map(params![now], |r| {
-        Ok(Schedule {
-          id: r.get(0)?, name: r.get(1)?, cron: r.get(2)?, template: r.get(3)?,
-          input: r.get(4)?, enabled: true, next_run_ms: r.get(5)?, missed_policy: r.get(6)?,
-        })
-      })
-      .map_err(|e| e.to_string())?;
-    let due: Vec<Schedule> = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-    for sch in &due {
-      let next = next_cron_ms(&sch.cron, now)?;
-      s.conn
-        .execute(
-          "UPDATE schedules SET last_run_ms=?1, next_run_ms=?2 WHERE id=?3",
-          params![now, next, sch.id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(due)
-  })
+  with_store(&app, |s| round5::schedule_due_in_store(s, now_ms()))
 }
 
 #[tauri::command]
@@ -767,7 +913,8 @@ mod tests {
   #[test]
   fn templates_expandable() {
     let t = builtin_templates();
-    assert_eq!(t.len(), 7);
+    assert_eq!(t.len(), 9);
     assert!(t.iter().any(|(k, _)| k == "peer"));
+    assert!(t.iter().any(|(k, _)| k == "intake"));
   }
 }

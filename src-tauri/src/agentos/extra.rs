@@ -45,9 +45,17 @@ pub struct EmbeddingConfig {
 }
 
 fn embedding_config(s: &Store) -> EmbeddingConfig {
-  setting_get(s, "embedding")
+  let mut cfg: EmbeddingConfig = setting_get(s, "embedding")
     .and_then(|v| serde_json::from_str(&v).ok())
-    .unwrap_or_default()
+    .unwrap_or_default();
+  // api_key 可能是 credential:<name> 引用：解锁时解密，未解锁保留引用
+  // 由 embed_texts 明确报错，不把引用当 key 发出。
+  if cfg.api_key.starts_with("credential:") {
+    if let Ok(plain) = super::round5::resolve_secret_value(s, &cfg.api_key) {
+      cfg.api_key = plain;
+    }
+  }
+  cfg
 }
 
 #[tauri::command]
@@ -66,7 +74,18 @@ pub fn agentos_embedding_set(app: AppHandle, config: EmbeddingConfig) -> Result<
   with_store(&app, |s| {
     let mut cfg = config;
     if cfg.api_key == "********" {
-      cfg.api_key = embedding_config(s).api_key; // 掩码表示不修改
+      // 掩码表示不修改：保留库中原值（可能是 credential: 引用）
+      cfg.api_key = setting_get(s, "embedding")
+        .and_then(|v| serde_json::from_str::<EmbeddingConfig>(&v).ok())
+        .map(|c| c.api_key).unwrap_or_default();
+    } else if !cfg.api_key.is_empty() && !cfg.api_key.starts_with("credential:") {
+      if super::round5::vault_unlocked() {
+        cfg.api_key = super::round5::credential_store_in(
+          s, "embedding_api_key", "embedding", &cfg.api_key)?;
+      } else if super::round5::vault_initialized(s) {
+        return Err("凭据库已启用但未解锁：先解锁再保存 embedding key（不落明文）".into());
+      }
+      // 凭据库未初始化：兼容旧明文，界面提示一键迁移
     }
     setting_set(s, "embedding", &serde_json::to_string(&cfg).unwrap())
   })
@@ -85,6 +104,9 @@ pub fn cosine_vec(a: &[f64], b: &[f64]) -> f64 {
 async fn embed_texts(cfg: &EmbeddingConfig, texts: &[String]) -> Result<Vec<Vec<f64>>, String> {
   if cfg.provider == "off" || cfg.provider.is_empty() || cfg.base_url.is_empty() {
     return Err("embedding 未配置".into());
+  }
+  if cfg.api_key.starts_with("credential:") {
+    return Err("embedding key 在凭据库中，先解锁凭据库再用".into());
   }
   let url = format!("{}/embeddings", cfg.base_url.trim_end_matches('/'));
   let client = reqwest::Client::builder()
@@ -406,6 +428,8 @@ pub struct DispatchItem {
   pub account_uuid: String,
   /// 已注入上游产出与知识库引用的完整 prompt，前端直接发给单聊通道。
   pub prompt: String,
+  /// classify/extract 节点的 config JSON（account 模式校验回复用）。
+  pub config: String,
 }
 
 /// advance + 组装派发 prompt（上游 output + 知识库引用）。
@@ -415,9 +439,100 @@ pub async fn agentos_dispatch_plan(
   goal_id: String,
   use_kb: bool,
 ) -> Result<Vec<DispatchItem>, String> {
+  // §18 紧急停止：派发计划直接拒绝
+  with_store(&app, |s| super::round14::kill_switch_enforce(s))?;
+  // 第十六轮：错误预算耗尽冻结新派发（启用时）
+  with_store(&app, |s| {
+    super::round16::error_budget_freeze_enforce(s)
+  })?;
   let dispatched = super::agentos_advance(app.clone(), goal_id.clone())?;
   let mut items = vec![];
   for node in dispatched {
+    // classify/extract 目标节点：规则模式后端确定性求值（不派账号），
+    // 结果写目标变量总线 + trace；classify account 模式才派发账号。
+    let cfg: serde_json::Value =
+      serde_json::from_str(&node.prompt).unwrap_or_default();
+    let account_classify = node.kind == "classify"
+      && cfg["mode"].as_str() == Some("account");
+    if (node.kind == "classify" || node.kind == "extract") && !account_classify {
+      let started = super::store::now_ms();
+      let result = with_store(&app, |s| {
+        let all = super::load_nodes(s, &goal_id)?;
+        let goal_input: String = s.conn.query_row(
+          "SELECT input FROM goals WHERE id=?1", params![goal_id],
+          |r| r.get(0)).unwrap_or_default();
+        let mut input = goal_input;
+        for dep_id in &node.depends_on {
+          if let Some(dep) = all.iter().find(|n| &n.id == dep_id) {
+            if !dep.output.trim().is_empty() {
+              input.push_str(&format!("\n{}", dep.output));
+            }
+          }
+        }
+        let out = if node.kind == "classify" {
+          super::canvas::classify_text(&node.prompt, &input)?.to_string()
+        } else {
+          super::canvas::extract_params(&node.prompt, &input)?.to_string()
+        };
+        // 写回目标变量总线
+        let mut vars: std::collections::HashMap<String, String> = s.conn
+          .query_row("SELECT value FROM agentos_settings WHERE key=?1",
+            params![format!("goal_vars:{goal_id}")], |r| r.get::<_, String>(0))
+          .ok().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        let default_var = if node.kind == "classify" { "category" } else { "params" };
+        let out_var = cfg["outputVar"].as_str().unwrap_or(default_var);
+        let out_value = if node.kind == "classify" {
+          super::canvas::classify_category(&out)
+        } else {
+          out.clone()
+        };
+        // outputVar 带作用域前缀（user:/app:/temp:）时写对应层
+        if out_var.contains(':') {
+          super::round7::scoped_var_set_in_store(s, &goal_id, out_var, &out_value)?;
+        } else {
+          vars.insert(out_var.into(), out_value);
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) {
+          if let Some(obj) = v.as_object() {
+            for (k, val) in obj {
+              if val.is_string() || val.is_number() || val.is_boolean() {
+                vars.insert(k.clone(), match val {
+                  serde_json::Value::String(t) => t.clone(),
+                  other => other.to_string(),
+                });
+              }
+            }
+          }
+        }
+        s.conn.execute(
+          "INSERT INTO agentos_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+          params![format!("goal_vars:{goal_id}"),
+                  serde_json::to_string(&vars).unwrap()])
+          .map_err(|e| e.to_string())?;
+        s.conn.execute(
+          "UPDATE task_nodes SET status='done', output=?1 WHERE id=?2",
+          params![out, node.id]).map_err(|e| e.to_string())?;
+        s.append_event(&goal_id, "node.done", &out)?;
+        super::enhance::trace_insert(s, "goal", &goal_id, &node.id,
+          &node.title, &node.kind, "done", started,
+          super::store::now_ms(), &input, &out, node.retries, "")?;
+        Ok::<(), String>(())
+      });
+      if let Err(e) = result {
+        let _ = with_store(&app, |s| {
+          s.conn.execute(
+            "UPDATE task_nodes SET status='failed', output=?1 WHERE id=?2",
+            params![e, node.id]).map_err(|x| x.to_string())?;
+          s.append_event(&goal_id, "node.failed", &e)?;
+          super::enhance::trace_insert(s, "goal", &goal_id, &node.id,
+            &node.title, &node.kind, "failed", started,
+            super::store::now_ms(), "", "", node.retries, &e)?;
+          Ok::<(), String>(())
+        });
+        return Err(format!("节点「{}」确定性求值失败：{e}", node.title));
+      }
+      continue;
+    }
     let upstream = with_store(&app, |s| {
       let all = super::load_nodes(s, &goal_id)?;
       let mut text = String::new();
@@ -437,13 +552,42 @@ pub async fn agentos_dispatch_plan(
     } else {
       String::new()
     };
+    let node_config = if matches!(node.kind.as_str(), "classify" | "extract") {
+      node.prompt.clone()
+    } else { String::new() };
+    let node_prompt = if account_classify {
+      let cats: Vec<String> = cfg["categories"].as_array().map(|a| a.iter()
+        .filter_map(|c| c["name"].as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+      format!("请把下面的问题分到以下类别之一，只输出 JSON {{\"category\":\"类别名\"}}。类别：{}",
+        cats.join("/"))
+    } else { node.prompt.clone() };
+    // 第十四轮 Transcript 通道：派发登记 user 消息（启用时）
+    let _ = with_store(&app, |s| {
+      super::round14::transcript_append_in_store(
+        s, &goal_id, &node.id, "user", &node_prompt).map(|_| ())
+    });
     items.push(DispatchItem {
       node_id: node.id,
       title: node.title,
       kind: node.kind,
       provider_id: node.provider_id,
       account_uuid: node.account_uuid,
-      prompt: format!("{}{}{}", node.prompt, upstream, kb),
+      config: node_config,
+      prompt: {
+        // 状态作用域合并：temp>session>user>app，{{user:x}} 亦可引用
+        let vars = with_store(&app, |s| {
+          Ok(super::round7::merged_vars(s, &goal_id))
+        }).unwrap_or_default();
+        // 第十轮：规格锚点每轮重注入防漂移 + Magentic 双账本摘要
+        let anchors = with_store(&app, |s| {
+          Ok(format!("{}{}",
+            super::round10::spec_anchor_context(s, &goal_id),
+            super::round10::magentic_context(s, &goal_id)))
+        }).unwrap_or_default();
+        super::canvas::substitute_vars(
+          &format!("{}{}{}{}", anchors, node_prompt, upstream, kb), &vars)
+      },
     });
   }
   Ok(items)
@@ -507,7 +651,15 @@ pub fn agentos_webhook_config(
 ) -> Result<(), String> {
   with_store(&app, |s| {
     setting_set(s, "webhook_port", &port.to_string())?;
-    setting_set(s, "webhook_token", &token)
+    // token 优先入凭据库，普通配置只留 credential: 引用
+    let stored = if super::round5::vault_unlocked() {
+      super::round5::credential_store_in(s, "webhook_token", "webhook", &token)?
+    } else if super::round5::vault_initialized(s) {
+      return Err("凭据库已启用但未解锁：先解锁再保存 webhook token（不落明文）".into());
+    } else {
+      token.clone()
+    };
+    setting_set(s, "webhook_token", &stored)
   })
 }
 
@@ -522,7 +674,9 @@ pub async fn agentos_webhook_start(app: AppHandle) -> Result<String, String> {
     let port: u16 = setting_get(s, "webhook_port")
       .and_then(|v| v.parse().ok())
       .unwrap_or(18787);
-    let token = setting_get(s, "webhook_token").unwrap_or_default();
+    let raw_token = setting_get(s, "webhook_token").unwrap_or_default();
+    let token = super::round5::resolve_secret_value(s, &raw_token)
+      .map_err(|_| "webhook token 在凭据库中，先解锁凭据库再启动监听".to_string())?;
     Ok((port, token, PathBuf::new()))
   })
   .and_then(|(port, token, _)| {
@@ -539,17 +693,36 @@ pub async fn agentos_webhook_start(app: AppHandle) -> Result<String, String> {
       WEBHOOK_RUNNING.store(false, Ordering::SeqCst);
       format!("Webhook 端口绑定失败: {e}")
     })?;
+  let app_hook = app.clone();
   tauri::async_runtime::spawn(async move {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     while WEBHOOK_RUNNING.load(Ordering::SeqCst) {
       let Ok((mut sock, _)) = listener.accept().await else { continue };
       let token = token.clone();
       let db_path = db_path.clone();
+      let app_hook = app_hook.clone();
       tokio::spawn(async move {
         let mut buf = vec![0u8; 65536];
         let n = sock.read(&mut buf).await.unwrap_or(0);
         let req = String::from_utf8_lossy(&buf[..n]).to_string();
         let (status, body) = handle_webhook(&req, &token, &db_path);
+        if status >= 400 {
+          // 触发失败：记 trigger_logs 并发事件，前端收到后弹系统通知
+          if let Ok(s) = Store::open(&db_path) {
+            let _ = s.conn.execute(
+              "INSERT INTO trigger_logs VALUES(?1,'webhook',?2,0,?3)",
+              params![uuid::Uuid::new_v4().to_string(),
+                      format!("HTTP {status}: {body}").chars().take(500).collect::<String>(),
+                      now_ms()]);
+          }
+          #[cfg(not(test))]
+          {
+            use tauri::Emitter;
+            let _ = app_hook.emit("agentos-failure",
+              serde_json::json!({"title": "AgentOS 触发失败",
+                "detail": format!("Webhook HTTP {status}: {body}")}));
+          }
+        }
         let resp = format!(
           "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
           body.len()
@@ -571,6 +744,45 @@ pub fn handle_webhook(req: &str, token: &str, db_path: &Path) -> (u16, String) {
   if first.starts_with("GET /health") {
     return (200, "{\"ok\":true}".into());
   }
+  // MCP 出站端点：开关+发布 token 哈希校验在 round5 内完成
+  if first.starts_with("POST /mcp") {
+    let presented = req.lines()
+      .find(|l| l.to_lowercase().starts_with("x-agentos-token:"))
+      .map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string())
+      .or_else(|| first.split("token=").nth(1)
+        .map(|v| v.split(|c| c == ' ' || c == '&').next().unwrap_or("").to_string()))
+      .unwrap_or_default();
+    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    return match Store::open(db_path) {
+      Ok(s) => super::round5::handle_mcp_rpc(&s, body, &presented),
+      Err(e) => (500, format!("{{\"error\":\"{}\"}}", e.replace('"', "'"))),
+    };
+  }
+  // A2A 出站端点：Agent Card 公开发现（发布开关控制），RPC 自带 token 校验
+  if first.starts_with("GET /.well-known/agent-card.json")
+    || first.starts_with("GET /.well-known/agent.json")
+  {
+    return match Store::open(db_path) {
+      Ok(s) => super::round6::handle_a2a_card(&s),
+      Err(e) => (500, format!("{{\"error\":\"{}\"}}", e.replace('"', "'"))),
+    };
+  }
+  if first.starts_with("POST /a2a") {
+    let presented = req.lines()
+      .find(|l| l.to_lowercase().starts_with("authorization:"))
+      .map(|l| l.split(':').nth(1).unwrap_or("").trim()
+        .trim_start_matches("Bearer ").trim_start_matches("bearer ")
+        .to_string())
+      .or_else(|| req.lines()
+        .find(|l| l.to_lowercase().starts_with("x-agentos-token:"))
+        .map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string()))
+      .unwrap_or_default();
+    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    return match Store::open(db_path) {
+      Ok(s) => super::round6::handle_a2a_rpc(&s, body, &presented),
+      Err(e) => (500, format!("{{\"error\":\"{}\"}}", e.replace('"', "'"))),
+    };
+  }
   if !authed {
     return (401, "{\"error\":\"unauthorized\"}".into());
   }
@@ -582,6 +794,52 @@ pub fn handle_webhook(req: &str, token: &str, db_path: &Path) -> (u16, String) {
     }) {
       Ok(id) => (201, format!("{{\"goalId\":\"{id}\"}}")),
       Err(e) => (400, format!("{{\"error\":\"{}\"}}", e.replace('"', "'"))),
+    };
+  }
+  // API 服务化（借鉴 Dify/n8n 把工作流发布为 API）：只读查询端点
+  if first.starts_with("GET /goals") {
+    return match Store::open(db_path).and_then(|s| {
+      let mut stmt = s.conn.prepare(
+        "SELECT id,title,template,status,budget_limit,budget_spent FROM goals ORDER BY created_at_ms DESC LIMIT 100",
+      ).map_err(|e| e.to_string())?;
+      let rows = stmt.query_map([], |r| {
+        Ok(serde_json::json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?,
+          "template": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?,
+          "budgetLimit": r.get::<_, f64>(4)?, "budgetSpent": r.get::<_, f64>(5)?}))
+      }).map_err(|e| e.to_string())?;
+      rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }) {
+      Ok(goals) => (200, serde_json::json!({"goals": goals}).to_string()),
+      Err(e) => (500, format!("{{\"error\":\"{}\"}}", e.replace('"', "'"))),
+    };
+  }
+  if first.starts_with("GET /goal") {
+    let id = first.split("id=").nth(1)
+      .map(|v| v.split(|c| c == ' ' || c == '&').next().unwrap_or(""))
+      .unwrap_or("");
+    if id.is_empty() {
+      return (400, "{\"error\":\"missing id\"}".into());
+    }
+    return match Store::open(db_path).and_then(|s| {
+      let goal = s.conn.query_row(
+        "SELECT id,title,template,status FROM goals WHERE id=?1", params![id],
+        |r| Ok(serde_json::json!({"id": r.get::<_, String>(0)?,
+          "title": r.get::<_, String>(1)?, "template": r.get::<_, String>(2)?,
+          "status": r.get::<_, String>(3)?})),
+      ).map_err(|_| "goal not found".to_string())?;
+      let mut stmt = s.conn.prepare(
+        "SELECT title,kind,status,output FROM task_nodes WHERE goal_id=?1",
+      ).map_err(|e| e.to_string())?;
+      let nodes: Vec<serde_json::Value> = stmt.query_map(params![id], |r| {
+        Ok(serde_json::json!({"title": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
+          "status": r.get::<_, String>(2)?,
+          "output": r.get::<_, String>(3)?.chars().take(2000).collect::<String>()}))
+      }).map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+      Ok(serde_json::json!({"goal": goal, "nodes": nodes}).to_string())
+    }) {
+      Ok(body) => (200, body),
+      Err(e) => (404, format!("{{\"error\":\"{}\"}}", e.replace('"', "'"))),
     };
   }
   (404, "{\"error\":\"not found\"}".into())
@@ -761,6 +1019,13 @@ mod tests {
     assert_eq!(status, 201, "{body}");
     let (status, _) = handle_webhook(req, "wrong", &db);
     assert_eq!(status, 401);
+    let (status, body) = handle_webhook(
+      "GET /goals HTTP/1.1\r\nX-AgentOS-Token: secret", "secret", &db);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("测试"));
+    let (status, _) = handle_webhook(
+      "GET /goal?id=nope HTTP/1.1\r\nX-AgentOS-Token: secret", "secret", &db);
+    assert_eq!(status, 404);
     let _ = std::fs::remove_dir_all(&dir);
   }
 

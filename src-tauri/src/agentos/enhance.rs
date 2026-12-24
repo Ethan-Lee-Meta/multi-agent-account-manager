@@ -325,7 +325,7 @@ pub struct Memory {
   pub created_at_ms: i64,
 }
 
-fn memory_insert(s: &Store, scope: &str, title: &str, content: &str, goal_id: &str)
+pub(crate) fn memory_insert(s: &Store, scope: &str, title: &str, content: &str, goal_id: &str)
   -> Result<Memory, String> {
   let m = Memory {
     id: uuid::Uuid::new_v4().to_string(),
@@ -339,6 +339,14 @@ fn memory_insert(s: &Store, scope: &str, title: &str, content: &str, goal_id: &s
     "INSERT INTO memories VALUES(?1,?2,?3,?4,?5,?6)",
     params![m.id, m.scope, m.title, m.content, m.source_goal_id, m.created_at_ms],
   ).map_err(|e| e.to_string())?;
+  // §16 记忆投毒防护：写入路径扫描，命中自动隔离（不注入上下文）
+  super::round12::memory_guard_on_write(s, &m.id, &m.title, &m.content);
+  // 第十六轮：记忆写入溯源检疫（未验证来源隔离）
+  super::round16::memory_provenance_on_write(
+    s, &m.id, &m.scope, &m.content, &m.source_goal_id);
+  // 第十七轮：记忆认识标签（自产出 hypothesis/注入话术 noise）
+  super::round17::memory_epistemic_on_write(
+    s, &m.id, &m.content, &m.source_goal_id);
   // 同步进知识库 collection=memory，与 RAG 打通
   let doc_id = uuid::Uuid::new_v4().to_string();
   s.conn.execute(
@@ -394,8 +402,14 @@ pub fn agentos_memory_delete(app: AppHandle, id: String) -> Result<(), String> {
 
 pub fn rank_memories(memories: &[Memory], query: &str, top_k: usize) -> Vec<(Memory, f64)> {
   let q = term_freq(query);
+  let now = now_ms();
   let mut scored: Vec<(Memory, f64)> = memories.iter()
-    .map(|m| (m.clone(), cosine(&q, &term_freq(&format!("{} {}", m.title, m.content)))))
+    .map(|m| {
+      // 新近度加权（借鉴 CrewAI 分层记忆）：30 天半衰期，最高 +20%
+      let age_days = ((now - m.created_at_ms).max(0) as f64) / 86_400_000.0;
+      let recency = 1.0 + 0.2 * 0.5f64.powf(age_days / 30.0);
+      (m.clone(), cosine(&q, &term_freq(&format!("{} {}", m.title, m.content))) * recency)
+    })
     .filter(|(_, s)| *s > 0.0)
     .collect();
   scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -408,7 +422,11 @@ pub fn agentos_memory_search(
   app: AppHandle, query: String, top_k: usize,
 ) -> Result<Vec<Memory>, String> {
   with_store(&app, |s| {
-    Ok(rank_memories(&load_memories(s)?, &query, top_k).into_iter().map(|(m, _)| m).collect())
+    // 第十二轮：归档记忆（巩固合并/衰减）不再参与检索
+    let archived = super::round12::memory_archived_ids(s);
+    let active: Vec<Memory> = load_memories(s)?.into_iter()
+      .filter(|m| !archived.contains(&m.id)).collect();
+    Ok(rank_memories(&active, &query, top_k).into_iter().map(|(m, _)| m).collect())
   })
 }
 
@@ -429,7 +447,25 @@ pub fn agentos_memory_context(
   app: AppHandle, query: String, top_k: usize,
 ) -> Result<String, String> {
   with_store(&app, |s| {
-    Ok(format_memory_context(&rank_memories(&load_memories(s)?, &query, top_k)))
+    // 第十三轮：未验证记忆自动过期 sweep（启用时，取上下文前）
+    let _ = super::round13::memory_expiry_sweep_in_store(s);
+    // 第十二轮：归档记忆不注入上下文；命中记忆 touch 计频（强度加成）
+    let archived = super::round12::memory_archived_ids(s);
+    let active: Vec<Memory> = load_memories(s)?.into_iter()
+      .filter(|m| !archived.contains(&m.id))
+      // 第十五轮：记忆按主体隔离（启用时通用上下文只注入共享记忆）
+      .filter(|m| super::round15::memory_visible_in_generic_context(
+        s, &m.scope))
+      // 第十六轮：检疫隔离/拒绝记忆不注入
+      .filter(|m| super::round16::memory_not_quarantined(s, &m.id))
+      // 第十七轮：noise 认识标签记忆不注入
+      .filter(|m| super::round17::memory_not_noise(s, &m.id))
+      .collect();
+    let hits = rank_memories(&active, &query, top_k);
+    for (m, _) in &hits {
+      super::round12::memory_touch_in_store(s, &m.id);
+    }
+    Ok(format_memory_context(&hits))
   })
 }
 
@@ -495,7 +531,7 @@ fn sandbox_dir(app: &AppHandle, s: &Store) -> Result<std::path::PathBuf, String>
   Ok(dir)
 }
 
-fn audit(s: &Store, tool: &str, args: &str, ok: bool) {
+pub(crate) fn audit(s: &Store, tool: &str, args: &str, ok: bool) {
   let _ = s.conn.execute(
     "INSERT INTO tool_audit VALUES(?1,?2,?3,?4,?5)",
     params![uuid::Uuid::new_v4().to_string(), tool,
@@ -523,6 +559,9 @@ pub fn agentos_tool_file_list(app: AppHandle, rel: String) -> Result<Vec<String>
     let base = sandbox_dir(&app, s)?;
     std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     let dir = if rel.trim().is_empty() { base.clone() } else { resolve_in_sandbox(&base, &rel)? };
+    // 第十二轮：工具参数护栏 + 全路径允许清单
+    super::round12::enforce_tool_call(s, "file_list", &rel,
+      Some(&dir.to_string_lossy()), None)?;
     let mut names = vec![];
     for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
       let e = e.map_err(|e| e.to_string())?;
@@ -540,9 +579,18 @@ pub fn agentos_tool_file_read(app: AppHandle, rel: String) -> Result<String, Str
   with_store(&app, |s| {
     let base = sandbox_dir(&app, s)?;
     let path = resolve_in_sandbox(&base, &rel)?;
+    super::round12::enforce_tool_call(s, "file_read", &rel,
+      Some(&path.to_string_lossy()), None)?;
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     audit(s, "file_read", &rel, true);
-    Ok(text.chars().take(200_000).collect())
+    // §22 工具输出 effects（启用时 redact/suppress/interrupt）
+    let guarded = super::round18::output_guard_enforce(s, "file_read",
+      text.chars().take(200_000).collect());
+    // 第二十轮文件内容护栏：内容过密钥/注入扫描（启用时）
+    let guarded =
+      super::round20::file_content_guard_enforce(s, &rel, guarded)?;
+    // 第二十二轮工具结果暂存：大输出存产物只回预览（启用时）
+    Ok(super::round22::stash_if_large(s, "file_read", guarded))
   })
 }
 
@@ -558,6 +606,9 @@ pub fn agentos_tool_file_write(
     }
     let base = sandbox_dir(&app, s)?;
     let path = resolve_in_sandbox(&base, &rel)?;
+    super::round12::enforce_tool_call(s, "file_write",
+      &format!("{rel}\n{}", content.chars().take(20000).collect::<String>()),
+      Some(&path.to_string_lossy()), None)?;
     if let Some(parent) = path.parent() {
       std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -572,6 +623,10 @@ pub async fn agentos_tool_http_get(app: AppHandle, url: String) -> Result<String
   if !(url.starts_with("http://") || url.starts_with("https://")) {
     return Err("只允许 http/https URL".into());
   }
+  // 第十二轮：工具参数护栏 + 域名允许清单（请求发出前）
+  with_store(&app, |s| {
+    super::round12::enforce_tool_call(s, "http_get", &url, None, Some(&url))
+  })?;
   let client = reqwest::Client::builder()
     .timeout(std::time::Duration::from_secs(30))
     .build().map_err(|e| e.to_string())?;
@@ -582,8 +637,12 @@ pub async fn agentos_tool_http_get(app: AppHandle, url: String) -> Result<String
     return Err(format!("HTTP {}", resp.status().as_u16()));
   }
   let text = resp.text().await.map_err(|e| e.to_string())?;
-  let _ = with_store(&app, |s| { audit(s, "http_get", &url, true); Ok(()) });
-  Ok(text.chars().take(200_000).collect())
+  let truncated: String = text.chars().take(200_000).collect();
+  // §22 工具输出 effects（启用时 redact/suppress/interrupt）
+  with_store(&app, |s| {
+    audit(s, "http_get", &url, true);
+    Ok(super::round18::output_guard_enforce(s, "http_get", truncated))
+  })
 }
 
 #[derive(Serialize)]
@@ -657,7 +716,10 @@ pub fn agentos_goal_report(app: AppHandle, goal_id: String) -> Result<String, St
         created_at_ms: r.get(7)?,
       }),
     ).map_err(|_| "goal 不存在".to_string())?;
-    Ok(build_report(&goal, &load_nodes(s, &goal_id)?, &s.list_events(&goal_id, 0)?))
+    let report = build_report(&goal, &load_nodes(s, &goal_id)?, &s.list_events(&goal_id, 0)?);
+    // 报告尾部内嵌脱敏溯源块（节点链/模板/账号类型，不含账号标识）。
+    let prov = super::round5::goal_provenance(s, &goal_id)?;
+    Ok(format!("{report}{}", super::round5::provenance_markdown(&prov)))
   })
 }
 
@@ -801,13 +863,17 @@ pub fn node_group(config: &str) -> String {
 pub fn agentos_schedule_list(app: AppHandle) -> Result<Vec<super::Schedule>, String> {
   with_store(&app, |s| {
     let mut stmt = s.conn.prepare(
-      "SELECT id,name,cron,template,input,enabled,next_run_ms,missed_policy FROM schedules ORDER BY next_run_ms",
+      "SELECT id,name,cron,template,input,enabled,next_run_ms,missed_policy,
+              overlap_policy,parallel_limit,backfill FROM schedules ORDER BY next_run_ms",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| {
       Ok(super::Schedule {
         id: r.get(0)?, name: r.get(1)?, cron: r.get(2)?, template: r.get(3)?,
         input: r.get(4)?, enabled: r.get::<_, i64>(5)? != 0,
         next_run_ms: r.get(6)?, missed_policy: r.get(7)?,
+        overlap_policy: r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "skip".into()),
+        parallel_limit: r.get::<_, Option<i64>>(9)?.unwrap_or(1),
+        backfill: r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
       })
     }).map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -846,6 +912,13 @@ pub struct TriggerLog {
 pub fn agentos_trigger_log_add(
   app: AppHandle, source: String, detail: String, ok: bool,
 ) -> Result<(), String> {
+  #[cfg(not(test))]
+  if !ok {
+    use tauri::Emitter;
+    let _ = app.emit("agentos-failure",
+      serde_json::json!({"title": "AgentOS 触发失败",
+        "detail": format!("{source}: {detail}")}));
+  }
   with_store(&app, |s| {
     s.conn.execute(
       "INSERT INTO trigger_logs VALUES(?1,?2,?3,?4,?5)",
@@ -976,5 +1049,739 @@ mod tests {
       "INSERT INTO tool_audit VALUES('1','file_write','a.txt',0,0)", []).unwrap();
     assert_eq!(node_group("{\"group\":\"镜头组\"}"), "镜头组");
     assert_eq!(node_group("{}"), "");
+  }
+}
+
+// ---------- 8. 失败系统通知设置 + 笔记本工具辅助 ----------
+// 笔记本本体经上游 SessionManager 存储层 API 访问（lib.rs 命令），
+// 此处只放可单测的纯逻辑与设置/审计，避免耦合 accounts.json 格式。
+
+/// 通知开关：settings notify_enabled，默认开（无记录视为开）。
+pub fn notify_enabled_value(raw: Option<&str>) -> bool {
+  !matches!(raw, Some("0") | Some("false") | Some("off"))
+}
+
+#[tauri::command]
+pub fn agentos_notify_settings_get(app: AppHandle) -> Result<bool, String> {
+  with_store(&app, |s| Ok(notify_enabled_value(get_setting(s, "notify_enabled").as_deref())))
+}
+
+#[tauri::command]
+pub fn agentos_notify_settings_set(app: AppHandle, enabled: bool) -> Result<(), String> {
+  with_store(&app, |s| set_setting(s, "notify_enabled", if enabled { "1" } else { "0" }))
+}
+
+/// 供 lib.rs 通知命令读取开关（同一 store）。
+pub fn notify_is_enabled(app: &AppHandle) -> bool {
+  with_store(app, |s| Ok(notify_enabled_value(get_setting(s, "notify_enabled").as_deref())))
+    .unwrap_or(true)
+}
+
+/// 供 lib.rs 笔记本/通知命令写 tool_audit。
+pub fn audit_tool(app: &AppHandle, tool: &str, args: &str, ok: bool) {
+  let _ = with_store(app, |s| { audit(s, tool, args, ok); Ok(()) });
+}
+
+/// 笔记保存前校验（与沙箱写一致：写需 approved）。
+pub fn validate_note_save(title: &str, content: &str, approved: bool) -> Result<(), String> {
+  if !approved {
+    return Err("保存到笔记本需人工批准（approved=true）".into());
+  }
+  if title.trim().is_empty() && content.trim().is_empty() {
+    return Err("笔记标题和正文不能同时为空".into());
+  }
+  if content.chars().count() > 50_000 {
+    return Err("笔记正文超过 50000 字上限".into());
+  }
+  Ok(())
+}
+
+/// 通知文案截断（系统通知不宜过长）。
+pub fn notify_body(detail: &str) -> String {
+  let clean = detail.replace('\n', " ");
+  let mut out: String = clean.chars().take(180).collect();
+  if clean.chars().count() > 180 { out.push('…'); }
+  out
+}
+
+#[cfg(test)]
+mod round3_tests {
+  use super::*;
+
+  #[test]
+  fn notify_default_on_and_toggle() {
+    assert!(notify_enabled_value(None));
+    assert!(notify_enabled_value(Some("1")));
+    assert!(!notify_enabled_value(Some("0")));
+    assert!(!notify_enabled_value(Some("false")));
+    let s = Store::open_memory().unwrap();
+    assert!(notify_enabled_value(get_setting(&s, "notify_enabled").as_deref()));
+    set_setting(&s, "notify_enabled", "0").unwrap();
+    assert!(!notify_enabled_value(get_setting(&s, "notify_enabled").as_deref()));
+  }
+
+  #[test]
+  fn note_save_requires_approval() {
+    assert!(validate_note_save("t", "c", false).is_err());
+    assert!(validate_note_save("t", "c", true).is_ok());
+    assert!(validate_note_save("", "  ", true).is_err());
+    assert!(validate_note_save("t", &"x".repeat(50_001), true).is_err());
+    assert!(notify_body(&"长".repeat(300)).chars().count() <= 181);
+  }
+}
+
+// ---------- 11. Checkpoint 重跑 / Guardrails / 成本统计 ----------
+// 借鉴 LangGraph checkpoint time-travel、CrewAI guardrails（功能形态）。
+
+/// 下游闭包纯逻辑：node 及其全部传递下游。
+pub fn downstream_closure(nodes: &[TaskNode], start: &str) -> Vec<String> {
+  let mut out = vec![start.to_string()];
+  let mut i = 0;
+  while i < out.len() {
+    let cur = out[i].clone();
+    for n in nodes {
+      if n.depends_on.contains(&cur) && !out.contains(&n.id) {
+        out.push(n.id.clone());
+      }
+    }
+    i += 1;
+  }
+  out
+}
+
+/// 从指定节点重跑：该节点与下游重置 pending，上游 done 保留（checkpoint）。
+#[tauri::command]
+pub fn agentos_rerun_from_node(
+  app: AppHandle, goal_id: String, node_id: String,
+) -> Result<usize, String> {
+  with_store(&app, |s| {
+    let nodes = load_nodes(s, &goal_id)?;
+    if !nodes.iter().any(|n| n.id == node_id) {
+      return Err("节点不存在".into());
+    }
+    let ids = downstream_closure(&nodes, &node_id);
+    for id in &ids {
+      s.conn.execute(
+        "UPDATE task_nodes SET status='pending', retries=0 WHERE id=?1",
+        params![id]).map_err(|e| e.to_string())?;
+    }
+    s.conn.execute("UPDATE goals SET status='planned' WHERE id=?1", params![goal_id])
+      .map_err(|e| e.to_string())?;
+    s.append_event(&goal_id, "goal.rerun_from_node",
+      &format!("从节点 {node_id} 重跑 {} 个节点", ids.len()))?;
+    Ok(ids.len())
+  })
+}
+
+/// Guardrail 纯逻辑：必需关键词（逗号分隔）+ 最小长度 + 可选 JSON 要求。
+/// 返回 Err(反馈) 供失败带反馈重试。
+pub fn guardrail_check(output: &str, required: &str, min_len: usize, need_json: bool)
+  -> Result<(), String> {
+  if output.chars().count() < min_len {
+    return Err(format!("产出过短（{} < {min_len} 字），请扩充", output.chars().count()));
+  }
+  let missing: Vec<&str> = required.split(|c| c == ',' || c == '，')
+    .map(|k| k.trim()).filter(|k| !k.is_empty() && !output.contains(k)).collect();
+  if !missing.is_empty() {
+    return Err(format!("产出缺少必需内容：{}", missing.join("、")));
+  }
+  if need_json {
+    let start = output.find(['{', '[']);
+    let ok = start.map(|i| {
+      serde_json::from_str::<serde_json::Value>(&output[i..]).is_ok()
+    }).unwrap_or(false);
+    if !ok {
+      return Err("产出不是合法 JSON（结构化输出契约）".into());
+    }
+  }
+  Ok(())
+}
+
+#[tauri::command]
+pub fn agentos_guardrail_check(
+  output: String, required: String, min_len: usize, need_json: bool,
+) -> Result<bool, String> {
+  guardrail_check(&output, &required, min_len, need_json)?;
+  Ok(true)
+}
+
+/// 成本统计：按模板与目标汇总，供前端条形图。
+#[tauri::command]
+pub fn agentos_cost_stats(app: AppHandle) -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    let mut stmt = s.conn.prepare(
+      "SELECT template, COUNT(*), COALESCE(SUM(budget_spent),0) FROM goals GROUP BY template",
+    ).map_err(|e| e.to_string())?;
+    let by_template: Vec<serde_json::Value> = stmt.query_map([], |r| {
+      Ok(serde_json::json!({"template": r.get::<_, String>(0)?,
+        "goals": r.get::<_, i64>(1)?, "cost": r.get::<_, f64>(2)?}))
+    }).map_err(|e| e.to_string())?
+      .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let mut stmt = s.conn.prepare(
+      "SELECT title, budget_spent, budget_limit, status FROM goals ORDER BY budget_spent DESC LIMIT 20",
+    ).map_err(|e| e.to_string())?;
+    let top_goals: Vec<serde_json::Value> = stmt.query_map([], |r| {
+      Ok(serde_json::json!({"title": r.get::<_, String>(0)?,
+        "cost": r.get::<_, f64>(1)?, "budget": r.get::<_, f64>(2)?,
+        "status": r.get::<_, String>(3)?}))
+    }).map_err(|e| e.to_string())?
+      .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({"byTemplate": by_template, "topGoals": top_goals}))
+  })
+}
+
+#[cfg(test)]
+mod round4_tests {
+  use super::*;
+
+  fn tn(id: &str, deps: &[&str]) -> TaskNode {
+    TaskNode { id: id.into(), goal_id: "g".into(), title: id.into(), kind: "task".into(),
+      prompt: String::new(), provider_id: String::new(), account_uuid: String::new(),
+      depends_on: deps.iter().map(|d| d.to_string()).collect(), status: "done".into(),
+      retries: 0, max_retries: 2, output: String::new(), cost: 0.0 }
+  }
+
+  #[test]
+  fn rerun_closure_and_guardrail() {
+    let nodes = vec![tn("a", &[]), tn("b", &["a"]), tn("c", &["b"]), tn("d", &["a"])];
+    assert_eq!(downstream_closure(&nodes, "b"), vec!["b", "c"]);
+    assert_eq!(downstream_closure(&nodes, "a").len(), 4);
+    assert!(guardrail_check("结论：机会在充电桩", "结论,充电桩", 5, false).is_ok());
+    assert!(guardrail_check("太短", "", 10, false).is_err());
+    assert!(guardrail_check("没有关键词", "结论", 0, false).is_err());
+    assert!(guardrail_check("{\"a\":1}", "", 0, true).is_ok());
+    assert!(guardrail_check("不是json", "", 0, true).is_err());
+  }
+}
+
+/// 评测打分纯逻辑：关键词覆盖 60 分 + 长度适中 20 分 + 结构（分段/列表）20 分。
+pub fn eval_score(output: &str, required: &str) -> f64 {
+  let keys: Vec<&str> = required.split(|c| c == ',' || c == '，')
+    .map(|k| k.trim()).filter(|k| !k.is_empty()).collect();
+  let coverage = if keys.is_empty() { 60.0 } else {
+    keys.iter().filter(|k| output.contains(**k)).count() as f64 / keys.len() as f64 * 60.0
+  };
+  let len = output.chars().count();
+  let length_score = if (100..=3000).contains(&len) { 20.0 }
+    else if len >= 30 { 12.0 } else if len > 0 { 5.0 } else { 0.0 };
+  let structure = (if output.contains("\n\n") { 10.0 } else { 0.0 })
+    + (if output.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with('-') || t.starts_with('*') || t.starts_with('#')
+      }) { 10.0 } else { 0.0 });
+  (coverage + length_score + structure).min(100.0)
+}
+
+#[tauri::command]
+pub fn agentos_eval_outputs(outputs: Vec<String>, required: String) -> Vec<f64> {
+  outputs.iter().map(|o| eval_score(o, &required)).collect()
+}
+
+#[cfg(test)]
+mod eval_tests {
+  use super::*;
+  #[test]
+  fn eval_scoring_ranks_better_output() {
+    let good = format!("结论：新能源机会明确。\n\n- 充电桩\n- 储能\n{}", "详细分析。".repeat(30));
+    let bad = "还行";
+    assert!(eval_score(&good, "结论,充电桩") > eval_score(bad, "结论,充电桩"));
+    assert!(eval_score(&good, "结论,充电桩") >= 90.0);
+    assert_eq!(eval_score("", ""), 60.0); // 无关键词要求时覆盖满分，其余 0
+  }
+}
+
+// ---------- 目标级共享上下文变量（借鉴 AG2 ContextVariables 形态） ----------
+#[tauri::command]
+pub fn agentos_goal_vars_get(
+  app: AppHandle, goal_id: String,
+) -> Result<std::collections::HashMap<String, String>, String> {
+  with_store(&app, |s| {
+    Ok(s.conn.query_row(
+      "SELECT value FROM agentos_settings WHERE key=?1",
+      params![format!("goal_vars:{goal_id}")], |r| r.get::<_, String>(0),
+    ).ok()
+      .and_then(|v| serde_json::from_str(&v).ok())
+      .unwrap_or_default())
+  })
+}
+
+#[tauri::command]
+pub fn agentos_goal_vars_set(
+  app: AppHandle, goal_id: String,
+  vars: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+  if vars.len() > 100 {
+    return Err("变量数量超过 100 上限".into());
+  }
+  with_store(&app, |s| {
+    s.conn.execute(
+      "INSERT INTO agentos_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+      params![format!("goal_vars:{goal_id}"), serde_json::to_string(&vars).unwrap()])
+      .map_err(|e| e.to_string())?;
+    Ok(())
+  })
+}
+
+/// 记忆命名空间检索：scope 非空时只查该命名空间（借鉴 LangGraph Store）。
+#[tauri::command]
+pub fn agentos_memory_search_scoped(
+  app: AppHandle, query: String, top_k: usize, scope: String,
+) -> Result<Vec<Memory>, String> {
+  with_store(&app, |s| {
+    let all = load_memories(s)?;
+    let filtered: Vec<Memory> = if scope.trim().is_empty() {
+      all
+    } else {
+      all.into_iter().filter(|m| m.scope == scope).collect()
+    };
+    Ok(rank_memories(&filtered, &query, top_k).into_iter().map(|(m, _)| m).collect())
+  })
+}
+
+// ---------- 工具注册表（借鉴 Dify/Coze 插件形态，声明式清单） ----------
+#[tauri::command]
+pub fn agentos_tool_registry() -> Vec<serde_json::Value> {
+  [
+    ("sandbox_list", "列沙箱文件", false), ("sandbox_read", "读沙箱文件", false),
+    ("sandbox_write", "写沙箱文件（需审批）", true), ("http_get", "HTTP GET 抓取", false),
+    ("note_list", "列笔记本笔记", false), ("note_read", "读笔记本笔记", false),
+    ("note_save", "追加保存为新笔记（需审批）", true),
+    ("kb_search", "知识库检索", false), ("memory_search", "长期记忆检索", false),
+  ].iter().map(|(name, desc, needs_approval)| serde_json::json!({
+    "name": name, "description": desc, "needsApproval": needs_approval,
+  })).collect()
+}
+
+// ---------- 评测历史（借鉴 CrewAI Test 形态：多次运行留档对比） ----------
+#[tauri::command]
+pub fn agentos_eval_save(
+  app: AppHandle, prompt: String, required: String, results: String,
+) -> Result<String, String> {
+  let _: serde_json::Value = serde_json::from_str(&results)
+    .map_err(|e| format!("results 不是合法 JSON: {e}"))?;
+  let id = uuid::Uuid::new_v4().to_string();
+  with_store(&app, |s| {
+    s.conn.execute("INSERT INTO eval_runs VALUES(?1,?2,?3,?4,?5)",
+      params![id, prompt, required, results, now_ms()]).map_err(|e| e.to_string())?;
+    Ok(id.clone())
+  })
+}
+
+#[tauri::command]
+pub fn agentos_eval_history(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
+  with_store(&app, |s| {
+    let mut stmt = s.conn.prepare(
+      "SELECT prompt,required,results,created_at_ms FROM eval_runs ORDER BY created_at_ms DESC LIMIT 20",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| {
+      Ok(serde_json::json!({"prompt": r.get::<_, String>(0)?,
+        "required": r.get::<_, String>(1)?, "results": r.get::<_, String>(2)?,
+        "createdAtMs": r.get::<_, i64>(3)?}))
+    }).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+  })
+}
+
+/// 统一事件流导出（借鉴 LangGraph 多模式流式/AG2 类型化事件形态）：
+/// 目标事件账本导出为 JSON Lines，供外部工具消费/回放。
+#[tauri::command]
+pub fn agentos_events_export(app: AppHandle, goal_id: String) -> Result<String, String> {
+  with_store(&app, |s| {
+    let events = s.list_events(&goal_id, 0)?;
+    Ok(events.iter().map(|e| serde_json::json!({
+      "seq": e.seq, "kind": e.kind, "payload": e.payload,
+      "createdAtMs": e.created_at_ms,
+    }).to_string()).collect::<Vec<_>>().join("\n"))
+  })
+}
+
+/// 参数扫描展开纯逻辑（借鉴 ComfyUI 批量参数网格形态）：
+/// 模板含 {{value}}，values 逐行；上限 20。
+pub fn sweep_expand(template: &str, values: &str) -> Vec<String> {
+  values.lines().map(|v| v.trim()).filter(|v| !v.is_empty()).take(20)
+    .map(|v| template.replace("{{value}}", v)).collect()
+}
+
+#[tauri::command]
+pub fn agentos_sweep_expand(template: String, values: String) -> Vec<String> {
+  sweep_expand(&template, &values)
+}
+
+#[cfg(test)]
+mod sweep_tests {
+  use super::*;
+  #[test]
+  fn sweep_expands_values() {
+    assert_eq!(sweep_expand("分析{{value}}市场", "新能源\n储能\n"),
+               vec!["分析新能源市场", "分析储能市场"]);
+    assert_eq!(sweep_expand("x", &(0..30).map(|i| i.to_string())
+      .collect::<Vec<_>>().join("\n")).len(), 20);
+  }
+}
+
+// ---------- 节点级 Traces（借鉴 Dify/Langflow 节点级 trace 形态） ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeTrace {
+  pub id: String,
+  pub scope: String, // goal|canvas
+  pub owner_id: String,
+  pub node_id: String,
+  pub node_title: String,
+  pub kind: String,
+  pub status: String, // done|failed|paused|running
+  pub started_at_ms: i64,
+  pub finished_at_ms: i64,
+  pub duration_ms: i64,
+  pub input_summary: String,
+  pub output_summary: String,
+  pub retries: i64,
+  pub error: String,
+  pub source: String, // recorded|event（事件账本补齐）
+}
+
+pub fn summarize_text(text: &str, max: usize) -> String {
+  let t = text.trim();
+  if t.chars().count() <= max { t.to_string() }
+  else { format!("{}…", t.chars().take(max).collect::<String>()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn trace_insert(
+  s: &Store, scope: &str, owner_id: &str, node_id: &str, node_title: &str,
+  kind: &str, status: &str, started_at_ms: i64, finished_at_ms: i64,
+  input: &str, output: &str, retries: i64, error: &str,
+) -> Result<String, String> {
+  let id = uuid::Uuid::new_v4().to_string();
+  let finished = if finished_at_ms > 0 { finished_at_ms } else { now_ms() };
+  s.conn.execute(
+    "INSERT INTO node_traces VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+    params![id, scope, owner_id, node_id, node_title, kind, status,
+            started_at_ms, finished, (finished - started_at_ms).max(0),
+            summarize_text(input, 300), summarize_text(output, 300),
+            retries, summarize_text(error, 300)])
+    .map_err(|e| e.to_string())?;
+  Ok(id)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn agentos_trace_record(
+  app: AppHandle, scope: String, owner_id: String, node_id: String,
+  node_title: String, kind: String, status: String, started_at_ms: i64,
+  input_summary: String, output_summary: String, retries: i64, error: String,
+) -> Result<String, String> {
+  if scope != "goal" && scope != "canvas" {
+    return Err(format!("trace scope 只能是 goal/canvas，收到 {scope}"));
+  }
+  with_store(&app, |s| trace_insert(s, &scope, &owner_id, &node_id,
+    &node_title, &kind, &status, started_at_ms, now_ms(),
+    &input_summary, &output_summary, retries, &error))
+}
+
+/// 事件账本补齐：把 goal 事件 node.started→node.done/failed/rework
+/// 配对成 trace（老运行无 node_traces 记录时也能看时间线）。纯逻辑。
+pub fn traces_from_events(
+  goal_id: &str, events: &[super::store::Event],
+) -> Vec<NodeTrace> {
+  let mut out = vec![];
+  let mut open: Vec<(String, i64)> = vec![]; // (title, started)
+  for e in events {
+    match e.kind.as_str() {
+      "node.started" => open.push((e.payload.clone(), e.created_at_ms)),
+      "node.done" | "node.failed" | "node.rework" => {
+        let (title, started) = if open.is_empty() {
+          (String::new(), e.created_at_ms)
+        } else { open.remove(0) };
+        out.push(NodeTrace {
+          id: format!("event-{}", e.seq), scope: "goal".into(),
+          owner_id: goal_id.into(), node_id: String::new(),
+          node_title: title, kind: String::new(),
+          status: match e.kind.as_str() {
+            "node.done" => "done", "node.rework" => "paused",
+            _ => "failed",
+          }.into(),
+          started_at_ms: started, finished_at_ms: e.created_at_ms,
+          duration_ms: (e.created_at_ms - started).max(0),
+          input_summary: String::new(),
+          output_summary: summarize_text(&e.payload, 300),
+          retries: 0, error: String::new(), source: "event".into(),
+        });
+      }
+      _ => {}
+    }
+  }
+  for (title, started) in open {
+    out.push(NodeTrace {
+      id: format!("event-open-{started}"), scope: "goal".into(),
+      owner_id: goal_id.into(), node_id: String::new(), node_title: title,
+      kind: String::new(), status: "running".into(),
+      started_at_ms: started, finished_at_ms: 0, duration_ms: 0,
+      input_summary: String::new(), output_summary: String::new(),
+      retries: 0, error: String::new(), source: "event".into(),
+    });
+  }
+  out
+}
+
+#[tauri::command]
+pub fn agentos_traces_list(
+  app: AppHandle, scope: String, owner_id: String, limit: i64,
+) -> Result<Vec<NodeTrace>, String> {
+  with_store(&app, |s| {
+    let mut stmt = s.conn.prepare(
+      "SELECT id,scope,owner_id,node_id,node_title,kind,status,started_at_ms,
+       finished_at_ms,duration_ms,input_summary,output_summary,retries,error
+       FROM node_traces WHERE scope=?1 AND owner_id=?2
+       ORDER BY started_at_ms DESC LIMIT ?3").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(
+      params![scope, owner_id, limit.clamp(1, 500)], |r| {
+        Ok(NodeTrace {
+          id: r.get(0)?, scope: r.get(1)?, owner_id: r.get(2)?,
+          node_id: r.get(3)?, node_title: r.get(4)?, kind: r.get(5)?,
+          status: r.get(6)?, started_at_ms: r.get(7)?,
+          finished_at_ms: r.get(8)?, duration_ms: r.get(9)?,
+          input_summary: r.get(10)?, output_summary: r.get(11)?,
+          retries: r.get(12)?, error: r.get(13)?, source: "recorded".into(),
+        })
+      }).map_err(|e| e.to_string())?;
+    let mut traces: Vec<NodeTrace> =
+      rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    traces.reverse(); // 时间线正序
+    if scope == "goal" {
+      // 事件账本补齐：只补记录表未覆盖的早期事件（按完成时间去重粗判）
+      let events = s.list_events(&owner_id, 0)?;
+      let earliest = traces.first().map(|t| t.started_at_ms);
+      for t in traces_from_events(&owner_id, &events) {
+        if earliest.map(|e| t.finished_at_ms < e).unwrap_or(true) {
+          traces.push(t);
+        }
+      }
+      traces.sort_by_key(|t| t.started_at_ms);
+    }
+    Ok(traces)
+  })
+}
+
+#[tauri::command]
+pub fn agentos_traces_clear(
+  app: AppHandle, scope: String, owner_id: String,
+) -> Result<usize, String> {
+  with_store(&app, |s| {
+    s.conn.execute("DELETE FROM node_traces WHERE scope=?1 AND owner_id=?2",
+      params![scope, owner_id]).map_err(|e| e.to_string())
+  })
+}
+
+// ---------- App Mode 参数面板（借鉴 ComfyUI App Mode / Langflow Tweaks 形态） ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppParam {
+  pub name: String,
+  pub label: String,
+  pub param_type: String, // text|number|bool|select
+  pub required: bool,
+  pub default_value: String,
+  pub options: Vec<String>,
+  pub source: String, // expose|var|prompt
+}
+
+/// 收集暴露参数：节点 config.expose 显式声明优先，其次变量总线已有
+/// 变量，再次 prompt/config 中 {{变量}} 引用（排除 input/value 占位）。
+/// 纯逻辑可测。
+pub fn collect_app_params(
+  texts: &[String], vars: &HashMap<String, String>, expose_jsons: &[String],
+) -> Vec<AppParam> {
+  let mut out: Vec<AppParam> = vec![];
+  let mut seen: HashSet<String> = HashSet::new();
+  for raw in expose_jsons {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { continue };
+    let Some(list) = v["expose"].as_array() else { continue };
+    for item in list {
+      let name = item["name"].as_str().unwrap_or("").trim();
+      if name.is_empty() || !seen.insert(name.to_string()) { continue; }
+      out.push(AppParam {
+        name: name.into(),
+        label: item["label"].as_str().unwrap_or(name).into(),
+        param_type: item["type"].as_str().unwrap_or("text").into(),
+        required: item["required"].as_bool().unwrap_or(false),
+        default_value: item["default"].as_str().map(|s| s.to_string())
+          .or_else(|| vars.get(name).cloned()).unwrap_or_default(),
+        options: item["options"].as_array().map(|a| a.iter()
+          .filter_map(|o| o.as_str().map(|s| s.to_string())).collect())
+          .unwrap_or_default(),
+        source: "expose".into(),
+      });
+    }
+  }
+  let mut var_names: Vec<&String> = vars.keys().collect();
+  var_names.sort();
+  for name in var_names {
+    if seen.insert(name.clone()) {
+      let val = &vars[name];
+      out.push(AppParam {
+        name: name.clone(), label: name.clone(),
+        param_type: if val.parse::<f64>().is_ok() && !val.trim().is_empty() {
+          "number"
+        } else if val == "true" || val == "false" { "bool" } else { "text" }
+          .into(),
+        required: false, default_value: val.clone(), options: vec![],
+        source: "var".into(),
+      });
+    }
+  }
+  for text in texts {
+    let mut rest = text.as_str();
+    while let Some(a) = rest.find("{{") {
+      let Some(b) = rest[a..].find("}}") else { break };
+      let name = rest[a + 2..a + b].trim();
+      if !name.is_empty() && name != "input" && name != "value"
+        && seen.insert(name.to_string()) {
+        out.push(AppParam {
+          name: name.into(), label: name.into(), param_type: "text".into(),
+          required: true, default_value: String::new(), options: vec![],
+          source: "prompt".into(),
+        });
+      }
+      rest = &rest[a + b + 2..];
+    }
+  }
+  out
+}
+
+fn app_params_for(s: &Store, scope: &str, owner_id: &str)
+  -> Result<Vec<AppParam>, String> {
+  let (texts, vars, exposes) = match scope {
+    "canvas" => {
+      let nodes = super::canvas::load_nodes(s, owner_id)?;
+      (nodes.iter().map(|n| n.prompt.clone()).collect::<Vec<_>>(),
+       super::canvas::load_vars(s, owner_id),
+       nodes.iter().map(|n| n.config.clone()).collect::<Vec<_>>())
+    }
+    "goal" => {
+      let nodes = load_nodes(s, owner_id)?;
+      let vars: HashMap<String, String> = s.conn.query_row(
+        "SELECT value FROM agentos_settings WHERE key=?1",
+        params![format!("goal_vars:{owner_id}")], |r| r.get::<_, String>(0))
+        .ok().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+      (nodes.iter().map(|n| n.prompt.clone()).collect::<Vec<_>>(), vars, vec![])
+    }
+    other => return Err(format!("App Mode scope 只能是 goal/canvas，收到 {other}")),
+  };
+  Ok(collect_app_params(&texts, &vars, &exposes))
+}
+
+#[tauri::command]
+pub fn agentos_app_params(
+  app: AppHandle, scope: String, owner_id: String,
+) -> Result<Vec<AppParam>, String> {
+  with_store(&app, |s| app_params_for(s, &scope, &owner_id))
+}
+
+/// 校验并把 App Mode 表单值写入变量总线（canvas_vars/goal_vars）。
+/// 必填为空、number/bool/select 非法明确报错，不写入半成品。
+pub fn validate_app_values(
+  params_def: &[AppParam], values: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+  let mut out = HashMap::new();
+  for def in params_def {
+    let val = values.get(&def.name).cloned()
+      .unwrap_or_else(|| def.default_value.clone());
+    let val = val.trim().to_string();
+    if def.required && val.is_empty() {
+      return Err(format!("参数「{}」必填", def.label));
+    }
+    if val.is_empty() { continue; }
+    match def.param_type.as_str() {
+      "number" if val.parse::<f64>().is_err() =>
+        return Err(format!("参数「{}」需为数字，收到「{val}」", def.label)),
+      "bool" if !matches!(val.as_str(), "true" | "false") =>
+        return Err(format!("参数「{}」需为 true/false", def.label)),
+      "select" if !def.options.is_empty() && !def.options.contains(&val) =>
+        return Err(format!("参数「{}」只能选 {}", def.label, def.options.join("/"))),
+      _ => {}
+    }
+    out.insert(def.name.clone(), val);
+  }
+  Ok(out)
+}
+
+#[tauri::command]
+pub fn agentos_app_apply(
+  app: AppHandle, scope: String, owner_id: String,
+  values: HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+  with_store(&app, |s| {
+    let defs = app_params_for(s, &scope, &owner_id)?;
+    let applied = validate_app_values(&defs, &values)?;
+    let key = match scope.as_str() {
+      "canvas" => format!("canvas_vars:{owner_id}"),
+      "goal" => format!("goal_vars:{owner_id}"),
+      other => return Err(format!("App Mode scope 只能是 goal/canvas，收到 {other}")),
+    };
+    let mut vars: HashMap<String, String> = s.conn.query_row(
+      "SELECT value FROM agentos_settings WHERE key=?1",
+      params![key], |r| r.get::<_, String>(0))
+      .ok().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+    vars.extend(applied.clone());
+    s.conn.execute(
+      "INSERT INTO agentos_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+      params![key, serde_json::to_string(&vars).unwrap()])
+      .map_err(|e| e.to_string())?;
+    Ok(applied)
+  })
+}
+
+#[cfg(test)]
+mod trace_app_tests {
+  use super::*;
+
+  #[test]
+  fn traces_record_list_and_event_backfill() {
+    let s = Store::open_memory().unwrap();
+    trace_insert(&s, "canvas", "p1", "n1", "分类", "classify", "done",
+      1000, 1600, "输入文本", "{\"category\":\"售后\"}", 1, "").unwrap();
+    let (dur, retries): (i64, i64) = s.conn.query_row(
+      "SELECT duration_ms,retries FROM node_traces WHERE owner_id='p1'",
+      [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((dur, retries), (600, 1));
+    let ev = |seq: i64, kind: &str, payload: &str, at: i64| super::super::store::Event {
+      goal_id: "g1".into(), seq, kind: kind.into(),
+      payload: payload.into(), created_at_ms: at,
+    };
+    let traces = traces_from_events("g1", &[
+      ev(1, "node.started", "计划", 100), ev(2, "node.done", "计划完成", 400),
+      ev(3, "node.started", "执行", 500),
+    ]);
+    assert_eq!(traces.len(), 2);
+    assert_eq!(traces[0].node_title, "计划");
+    assert_eq!(traces[0].duration_ms, 300);
+    assert_eq!(traces[0].source, "event");
+    assert_eq!(traces[1].status, "running");
+  }
+
+  #[test]
+  fn app_params_collect_and_validate() {
+    let vars: HashMap<String, String> =
+      [("count".into(), "3".into())].into_iter().collect();
+    let defs = collect_app_params(
+      &["分析{{topic}}，共{{count}}篇，{{input}}".into()], &vars,
+      &[r#"{"expose":[{"name":"style","label":"风格","type":"select",
+          "options":["正式","活泼"],"default":"正式","required":true}]}"#.into()]);
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["style", "count", "topic"]);
+    assert_eq!(defs[1].param_type, "number");
+    assert!(defs[2].required);
+    let ok: HashMap<String, String> =
+      [("topic".into(), "新能源".into())].into_iter().collect();
+    let applied = validate_app_values(&defs, &ok).unwrap();
+    assert_eq!(applied["style"], "正式");
+    assert_eq!(applied["topic"], "新能源");
+    assert!(validate_app_values(&defs, &HashMap::new()).is_err());
+    let bad: HashMap<String, String> = [("topic".into(), "x".into()),
+      ("style".into(), "随意".into())].into_iter().collect();
+    assert!(validate_app_values(&defs, &bad).is_err());
   }
 }

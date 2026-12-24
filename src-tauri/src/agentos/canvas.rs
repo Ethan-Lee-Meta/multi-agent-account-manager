@@ -26,7 +26,7 @@ pub struct CanvasProject {
 pub struct CanvasNode {
   pub id: String,
   pub project_id: String,
-  pub kind: String, // text|ai_image|ai_video|export|confirm
+  pub kind: String, // text|ai_image|ai_video|export|confirm|subcanvas
   pub title: String,
   pub prompt: String,
   pub x: f64,
@@ -60,7 +60,7 @@ pub struct CanvasGraph {
   pub edges: Vec<CanvasEdge>,
 }
 
-pub const NODE_KINDS: [&str; 5] = ["text", "ai_image", "ai_video", "export", "confirm"];
+pub const NODE_KINDS: [&str; 15] = ["text", "ai_image", "ai_video", "export", "confirm", "subcanvas", "condition", "loop", "fanout", "transform", "http", "aggregate", "classify", "extract", "mcp_tool"];
 
 /// 模板：(key, [(kind,title,prompt,x,y)], [(from_idx,to_idx)])
 pub fn canvas_templates() -> Vec<(&'static str, Vec<(&'static str, &'static str, &'static str, f64, f64)>, Vec<(usize, usize)>)> {
@@ -272,6 +272,9 @@ pub fn agentos_canvas_upsert_node(app: AppHandle, node: CanvasNode) -> Result<Ca
     return Err(format!("未知节点类型: {}（支持 {}）", node.kind, NODE_KINDS.join("/")));
   }
   with_store(&app, |s| {
+    if node.kind == "subcanvas" {
+      validate_subcanvas_node(s, &node)?;
+    }
     let mut node = node;
     if node.id.is_empty() {
       node.id = uuid::Uuid::new_v4().to_string();
@@ -464,9 +467,54 @@ pub fn agentos_canvas_run_plan(app: AppHandle, project_id: String) -> Result<Vec
     if canvas_budget_exceeded(&project) {
       return Err("预算已达上限，画布暂停（复用目标预算机制）".into());
     }
+    // 条件分支：when 不匹配的下游标 skipped（视为完成不阻塞）
+    for _ in 0..10 {
+      let nodes = load_nodes(s, &project_id)?;
+      let edges = load_edges(s, &project_id)?;
+      let skip = nodes_to_skip(&nodes, &edges);
+      if skip.is_empty() { break; }
+      for id in skip {
+        s.conn.execute(
+          "UPDATE canvas_nodes SET status='done', output='skipped（分支未命中）' WHERE id=?1",
+          params![id]).map_err(|e| e.to_string())?;
+      }
+    }
+    // Pin/Bypass/Mute（借鉴 n8n Pin Data、ComfyUI Bypass/Mute、Langflow Freeze 形态）
+    for _ in 0..10 {
+      let nodes = load_nodes(s, &project_id)?;
+      let edges = load_edges(s, &project_id)?;
+      let mut changed = false;
+      for n in nodes.iter().filter(|n| n.status == "pending") {
+        let cfg: serde_json::Value = serde_json::from_str(&n.config).unwrap_or_default();
+        let upstream_done = edges.iter().filter(|e| e.to_id == n.id)
+          .all(|e| nodes.iter().any(|u| u.id == e.from_id && u.status == "done"));
+        if !upstream_done { continue; }
+        let upstream_text = edges.iter().filter(|e| e.to_id == n.id)
+          .filter_map(|e| nodes.iter().find(|u| u.id == e.from_id))
+          .map(|u| u.output.clone()).collect::<Vec<_>>().join("\n\n");
+        let action = if cfg["muted"].as_bool() == Some(true) {
+          Some("skipped（已静音）".to_string())
+        } else if cfg["pinned"].as_bool() == Some(true) && !n.output.trim().is_empty() {
+          Some(n.output.clone()) // Pin/Freeze：复用固定输出，不重复调用账号
+        } else if cfg["bypass"].as_bool() == Some(true) {
+          Some(upstream_text) // Bypass：上游直通
+        } else { None };
+        if let Some(out) = action {
+          s.conn.execute(
+            "UPDATE canvas_nodes SET status='done', output=?1 WHERE id=?2",
+            params![out, n.id]).map_err(|e| e.to_string())?;
+          changed = true;
+        }
+      }
+      if !changed { break; }
+    }
     let nodes = load_nodes(s, &project_id)?;
     let edges = load_edges(s, &project_id)?;
-    let items = ready_canvas_items(&nodes, &edges);
+    let vars = load_vars(s, &project_id);
+    let mut items = ready_canvas_items(&nodes, &edges);
+    for item in &mut items {
+      item.prompt = substitute_vars(&item.prompt, &vars);
+    }
     for item in &items {
       if item.node.kind != "confirm" {
         s.conn.execute("UPDATE canvas_nodes SET status='running' WHERE id=?1",
@@ -694,12 +742,20 @@ pub fn agentos_canvas_to_goal(app: AppHandle, project_id: String) -> Result<supe
     for n in &nodes {
       let deps: Vec<String> = edges.iter().filter(|e| e.to_id == n.id)
         .filter_map(|e| ids.get(&e.from_id).cloned()).collect();
-      let kind = if n.kind == "confirm" { "approval" } else { "task" };
+      let kind = match n.kind.as_str() {
+        "confirm" => "approval", "classify" => "classify",
+        "extract" => "extract", _ => "task",
+      };
       let status = if n.status == "done" { "done" } else { "pending" };
       s.conn.execute(
         "INSERT INTO task_nodes VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?11,?12)",
         params![ids[&n.id], goal.id, n.title, kind,
-                format!("[{}] {}", n.kind, n.prompt), n.provider_id, n.account_uuid,
+                if matches!(n.kind.as_str(), "classify" | "extract") {
+                  if n.config.trim().is_empty() || n.config.trim() == "{}" {
+                    n.prompt.clone()
+                  } else { n.config.clone() }
+                } else { format!("[{}] {}", n.kind, n.prompt) },
+                n.provider_id, n.account_uuid,
                 serde_json::to_string(&deps).unwrap(), status, n.max_retries, n.output, n.cost])
         .map_err(|e| e.to_string())?;
     }
@@ -746,13 +802,23 @@ pub fn agentos_canvas_from_goal(app: AppHandle, goal_id: String) -> Result<Canva
       let d = depth(&n.id, &by_id, &mut HashSet::new());
       let row = *layer_count.entry(d).or_insert(0);
       layer_count.insert(d, row + 1);
-      let kind = if n.kind == "approval" { "confirm" } else { "text" };
+      let kind = match n.kind.as_str() {
+        "approval" => "confirm", "classify" => "classify",
+        "extract" => "extract", _ => "text",
+      };
       let status = if n.status == "done" { "done" } else { "pending" };
       s.conn.execute(
-        "INSERT INTO canvas_nodes VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]',-1,?10,?11,0,?12,?13,'{}')",
-        params![ids[&n.id], project.id, kind, n.title, n.prompt,
+        "INSERT INTO canvas_nodes VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]',-1,?10,?11,0,?12,?13,?14)",
+        params![ids[&n.id], project.id, kind, n.title,
+                if matches!(n.kind.as_str(), "classify" | "extract") {
+                  String::new()
+                } else { n.prompt.clone() },
                 d as f64 * 300.0, row as f64 * 200.0, status, n.output,
-                n.provider_id, n.account_uuid, n.max_retries, n.cost])
+                n.provider_id, n.account_uuid, n.max_retries, n.cost,
+                if matches!(n.kind.as_str(), "classify" | "extract")
+                  && serde_json::from_str::<serde_json::Value>(&n.prompt).is_ok() {
+                  n.prompt.clone()
+                } else { "{}".to_string() }])
         .map_err(|e| e.to_string())?;
       for dep in &n.depends_on {
         if let Some(from) = ids.get(dep) {
@@ -783,5 +849,1148 @@ mod convert_tests {
     s.conn.execute("INSERT INTO canvas_runs VALUES('r1','p','done',1,2,'')", []).unwrap();
     let count: i64 = s.conn.query_row("SELECT COUNT(*) FROM canvas_materials", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 1);
+  }
+}
+
+// ---------- 子画布 ----------
+pub const SUBCANVAS_MAX_DEPTH: usize = 5;
+
+/// 子画布节点 config 中的子项目 id。
+pub fn subcanvas_ref(config: &str) -> Option<String> {
+  serde_json::from_str::<serde_json::Value>(config).ok()
+    .and_then(|v| v["subProjectId"].as_str().map(|s| s.trim().to_string()))
+    .filter(|s| !s.is_empty())
+}
+
+/// 从 root 出发沿 subcanvas 引用 DFS：返回引用链（含 root）；
+/// 环（项目直接/间接引用自己）、深度超限、引用不存在项目均报错。
+pub fn subcanvas_chain(s: &Store, root: &str) -> Result<Vec<String>, String> {
+  fn dfs(s: &Store, cur: &str, depth: usize, stack: &mut Vec<String>,
+         out: &mut Vec<String>) -> Result<(), String> {
+    if depth > SUBCANVAS_MAX_DEPTH {
+      return Err(format!("子画布嵌套超过 {SUBCANVAS_MAX_DEPTH} 层"));
+    }
+    if stack.iter().any(|p| p == cur) {
+      return Err(format!("子画布引用成环：{} -> {cur}", stack.join(" -> ")));
+    }
+    load_project(s, cur).map_err(|_| format!("子画布项目不存在: {cur}"))?;
+    stack.push(cur.to_string());
+    if !out.iter().any(|p| p == cur) { out.push(cur.to_string()); }
+    for n in load_nodes(s, cur)? {
+      if n.kind == "subcanvas" {
+        let sub = subcanvas_ref(&n.config)
+          .ok_or_else(|| format!("子画布节点「{}」未选择子项目", n.title))?;
+        dfs(s, &sub, depth + 1, stack, out)?;
+      }
+    }
+    stack.pop();
+    Ok(())
+  }
+  let mut out = vec![];
+  dfs(s, root, 0, &mut vec![], &mut out)?;
+  Ok(out)
+}
+
+fn validate_subcanvas_node(s: &Store, node: &CanvasNode) -> Result<(), String> {
+  let sub = subcanvas_ref(&node.config)
+    .ok_or("子画布节点需在 config.subProjectId 指定子项目")?;
+  if sub == node.project_id {
+    return Err("子画布不能引用自己所在的项目".into());
+  }
+  // 假设加入后从父项目校验整链（环/深度/存在性）
+  // 先校验子链本身，再查子链是否回指父项目
+  let chain = subcanvas_chain(s, &sub)?;
+  if chain.iter().any(|p| p == &node.project_id) {
+    return Err("子画布引用成环：子项目（间接）引用了父项目".into());
+  }
+  if chain.len() > SUBCANVAS_MAX_DEPTH {
+    return Err(format!("子画布嵌套超过 {SUBCANVAS_MAX_DEPTH} 层"));
+  }
+  Ok(())
+}
+
+#[tauri::command]
+pub fn agentos_canvas_validate_subcanvas(
+  app: AppHandle, project_id: String,
+) -> Result<Vec<String>, String> {
+  with_store(&app, |s| subcanvas_chain(s, &project_id))
+}
+
+/// 重置项目全部节点为 pending（手动重跑子画布/画布用）。
+#[tauri::command]
+pub fn agentos_canvas_reset_project(app: AppHandle, project_id: String) -> Result<(), String> {
+  with_store(&app, |s| {
+    s.conn.execute(
+      "UPDATE canvas_nodes SET status='pending', retries=0 WHERE project_id=?1",
+      params![project_id]).map_err(|e| e.to_string())?;
+    touch(s, &project_id)
+  })
+}
+
+/// 子画布产物汇总纯逻辑：优先 export 节点产出，否则全部 done 节点产出拼接。
+pub fn summarize_subcanvas(nodes: &[CanvasNode]) -> String {
+  let exports: Vec<&CanvasNode> = nodes.iter()
+    .filter(|n| n.kind == "export" && n.status == "done" && !n.output.trim().is_empty())
+    .collect();
+  let picked: Vec<&CanvasNode> = if exports.is_empty() {
+    nodes.iter().filter(|n| n.status == "done" && !n.output.trim().is_empty()).collect()
+  } else { exports };
+  picked.iter().map(|n| format!("【{}】{}", n.title, n.output))
+    .collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod subcanvas_tests {
+  use super::*;
+
+  fn proj(s: &Store, id: &str) {
+    s.conn.execute(
+      "INSERT INTO canvas_projects VALUES(?1,?1,'blank',0,0,'{}',1,1)", params![id]).unwrap();
+  }
+  fn sub_node(s: &Store, id: &str, project: &str, sub: &str) {
+    s.conn.execute(
+      "INSERT INTO canvas_nodes VALUES(?1,?2,'subcanvas','子','',0,0,'pending','','[]',-1,'','',0,2,0,?3)",
+      params![id, project, format!("{{\"subProjectId\":\"{sub}\"}}")]).unwrap();
+  }
+
+  #[test]
+  fn subcanvas_chain_cycle_depth_missing() {
+    let s = Store::open_memory().unwrap();
+    for p in ["a", "b", "c"] { proj(&s, p); }
+    sub_node(&s, "n1", "a", "b");
+    sub_node(&s, "n2", "b", "c");
+    assert_eq!(subcanvas_chain(&s, "a").unwrap(), vec!["a", "b", "c"]);
+    // 环：c -> a
+    sub_node(&s, "n3", "c", "a");
+    assert!(subcanvas_chain(&s, "a").unwrap_err().contains("环"));
+    // 缺失项目
+    let s2 = Store::open_memory().unwrap();
+    proj(&s2, "a");
+    sub_node(&s2, "n1", "a", "ghost");
+    assert!(subcanvas_chain(&s2, "a").is_err());
+    // 深度超限：链 7 层
+    let s3 = Store::open_memory().unwrap();
+    for i in 0..7 { proj(&s3, &format!("p{i}")); }
+    for i in 0..6 { sub_node(&s3, &format!("n{i}"), &format!("p{i}"), &format!("p{}", i + 1)); }
+    assert!(subcanvas_chain(&s3, "p0").unwrap_err().contains("层"));
+    assert_eq!(subcanvas_ref("{\"subProjectId\":\" x \"}").unwrap(), "x");
+    assert!(subcanvas_ref("{}").is_none());
+  }
+
+  #[test]
+  fn subcanvas_summary_prefers_export() {
+    let mk = |kind: &str, out: &str| CanvasNode {
+      id: kind.into(), project_id: "p".into(), kind: kind.into(), title: kind.into(),
+      prompt: String::new(), x: 0.0, y: 0.0, status: "done".into(), output: out.into(),
+      candidates: vec![], selected: -1, provider_id: String::new(),
+      account_uuid: String::new(), retries: 0, max_retries: 2, cost: 0.0, config: "{}".into(),
+    };
+    let nodes = vec![mk("text", "中间"), mk("export", "成片")];
+    assert_eq!(summarize_subcanvas(&nodes), "【export】成片");
+    assert!(summarize_subcanvas(&nodes[..1]).contains("中间"));
+  }
+}
+
+// ---------- 条件分支 / 循环 / 变量（借鉴 Dify/n8n 节点形态） ----------
+
+/// 条件求值纯逻辑：config {condType: contains|not_contains|regex|len_gt|always,
+/// condExpr: "..."}，对上游产物文本求值。
+pub fn eval_condition(config: &str, input: &str) -> bool {
+  let v: serde_json::Value = serde_json::from_str(config).unwrap_or_default();
+  let ty = v["condType"].as_str().unwrap_or("contains");
+  let expr = v["condExpr"].as_str().unwrap_or("");
+  match ty {
+    "always" => true,
+    "not_contains" => !input.contains(expr),
+    "len_gt" => input.chars().count() > expr.parse::<usize>().unwrap_or(0),
+    "regex" => regex_lite_match(expr, input),
+    _ => input.contains(expr),
+  }
+}
+
+/// 轻量正则子集：支持 . * + ? [] ^ $ 与字面量（避免引入 regex 依赖进 stub）。
+/// 复杂模式回退为子串匹配，明确不假装完整正则。
+pub fn regex_lite_match(pattern: &str, text: &str) -> bool {
+  // 仅处理常见形态：^...$ 锚点 + .* 通配；其余按子串
+  let anchored_start = pattern.starts_with('^');
+  let anchored_end = pattern.ends_with('$') && !pattern.ends_with("\\$");
+  let core = pattern.trim_start_matches('^').trim_end_matches('$');
+  if !core.contains(".*") {
+    return if anchored_start && anchored_end { text == core }
+      else if anchored_start { text.starts_with(core) }
+      else if anchored_end { text.ends_with(core) }
+      else { text.contains(core) };
+  }
+  let parts: Vec<&str> = core.split(".*").collect();
+  let mut pos = 0usize;
+  for (i, part) in parts.iter().enumerate() {
+    if part.is_empty() { continue; }
+    match text[pos..].find(part) {
+      Some(idx) => {
+        if i == 0 && anchored_start && idx != 0 { return false; }
+        pos += idx + part.len();
+      }
+      None => return false,
+    }
+  }
+  if anchored_end {
+    if let Some(last) = parts.iter().rev().find(|p| !p.is_empty()) {
+      return text.ends_with(last);
+    }
+  }
+  true
+}
+
+/// 节点分支条件 config.when："true"/"false"/空（无条件）。
+pub fn node_when(config: &str) -> String {
+  serde_json::from_str::<serde_json::Value>(config).ok()
+    .and_then(|v| v["when"].as_str().map(|s| s.to_string()))
+    .unwrap_or_default()
+}
+
+/// 变量替换：{{name}} -> variables[name]，未定义保留原样并在返回中可查。
+pub fn substitute_vars(text: &str, vars: &std::collections::HashMap<String, String>) -> String {
+  let mut out = text.to_string();
+  for (k, v) in vars {
+    out = out.replace(&format!("{{{{{k}}}}}"), v);
+  }
+  out
+}
+
+pub fn load_vars(s: &Store, project_id: &str)
+  -> std::collections::HashMap<String, String> {
+  let raw: Option<String> = s.conn.query_row(
+    "SELECT value FROM agentos_settings WHERE key=?1",
+    params![format!("canvas_vars:{project_id}")], |r| r.get(0)).ok();
+  raw.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn agentos_canvas_vars_get(
+  app: AppHandle, project_id: String,
+) -> Result<std::collections::HashMap<String, String>, String> {
+  with_store(&app, |s| Ok(load_vars(s, &project_id)))
+}
+
+#[tauri::command]
+pub fn agentos_canvas_vars_set(
+  app: AppHandle, project_id: String,
+  vars: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+  if vars.len() > 100 {
+    return Err("变量数量上限 100".into());
+  }
+  with_store(&app, |s| {
+    s.conn.execute(
+      "INSERT INTO agentos_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+      params![format!("canvas_vars:{project_id}"),
+              serde_json::to_string(&vars).unwrap()])
+      .map_err(|e| e.to_string())?;
+    Ok(())
+  })
+}
+
+/// 条件节点完成后，下游 when 不匹配的 pending 节点标 skipped（视为完成，
+/// 不阻塞其下游）；run_plan 前调用，返回被跳过数量。纯逻辑部分可测：
+/// 给定节点/边，算出应跳过的节点 id。
+pub fn nodes_to_skip(nodes: &[CanvasNode], edges: &[CanvasEdge]) -> Vec<String> {
+  let by_id: HashMap<&str, &CanvasNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+  nodes.iter()
+    .filter(|n| n.status == "pending" || n.status == "ready")
+    .filter(|n| {
+      let when = node_when(&n.config);
+      if when.is_empty() { return false; }
+      // 任一上游是已完成条件节点且分支不匹配 -> 跳过
+      edges.iter().filter(|e| e.to_id == n.id)
+        .filter_map(|e| by_id.get(e.from_id.as_str()))
+        .any(|u| u.status == "done" && (
+          (u.kind == "condition" && u.output.trim() != when)
+          || (u.kind == "classify" && classify_category(&u.output) != when)))
+    })
+    .map(|n| n.id.clone())
+    .collect()
+}
+
+#[cfg(test)]
+mod cond_tests {
+  use super::*;
+
+  #[test]
+  fn condition_eval_and_regex_lite() {
+    assert!(eval_condition("{\"condType\":\"contains\",\"condExpr\":\"通过\"}", "评审通过"));
+    assert!(!eval_condition("{\"condType\":\"not_contains\",\"condExpr\":\"失败\"}", "失败了"));
+    assert!(eval_condition("{\"condType\":\"len_gt\",\"condExpr\":\"3\"}", "一二三四"));
+    assert!(eval_condition("{\"condType\":\"always\"}", ""));
+    assert!(regex_lite_match("^报告.*完成$", "报告已完成"));
+    assert!(!regex_lite_match("^报告.*完成$", "xx报告完成"));
+    assert!(regex_lite_match("a.*b.*c", "a1b2c"));
+    assert!(!regex_lite_match("a.*b.*c", "acb"));
+  }
+
+  #[test]
+  fn vars_substitute_and_skip_branch() {
+    let vars: std::collections::HashMap<String, String> =
+      [("topic".into(), "新能源".into())].into_iter().collect();
+    assert_eq!(substitute_vars("分析{{topic}}与{{unknown}}", &vars),
+               "分析新能源与{{unknown}}");
+    let mk = |id: &str, kind: &str, status: &str, out: &str, cfg: &str| CanvasNode {
+      id: id.into(), project_id: "p".into(), kind: kind.into(), title: id.into(),
+      prompt: String::new(), x: 0.0, y: 0.0, status: status.into(), output: out.into(),
+      candidates: vec![], selected: -1, provider_id: String::new(),
+      account_uuid: String::new(), retries: 0, max_retries: 2, cost: 0.0, config: cfg.into(),
+    };
+    let nodes = vec![
+      mk("c", "condition", "done", "true", "{}"),
+      mk("a", "text", "pending", "", "{\"when\":\"true\"}"),
+      mk("b", "text", "pending", "", "{\"when\":\"false\"}"),
+      mk("d", "text", "pending", "", "{}"),
+    ];
+    let edges = vec![
+      CanvasEdge { id: "1".into(), project_id: "p".into(), from_id: "c".into(), to_id: "a".into() },
+      CanvasEdge { id: "2".into(), project_id: "p".into(), from_id: "c".into(), to_id: "b".into() },
+      CanvasEdge { id: "3".into(), project_id: "p".into(), from_id: "c".into(), to_id: "d".into() },
+    ];
+    assert_eq!(nodes_to_skip(&nodes, &edges), vec!["b".to_string()]);
+  }
+}
+
+/// 条件节点求值并完成：output 写 "true"/"false"，下游 when 据此分支。
+#[tauri::command]
+pub fn agentos_canvas_eval_condition(app: AppHandle, node_id: String) -> Result<bool, String> {
+  with_store(&app, |s| {
+    let (project_id, config): (String, String) = s.conn.query_row(
+      "SELECT project_id,config FROM canvas_nodes WHERE id=?1", params![node_id],
+      |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+    let nodes = load_nodes(s, &project_id)?;
+    let edges = load_edges(s, &project_id)?;
+    let by_id: HashMap<&str, &CanvasNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let input: Vec<String> = edges.iter().filter(|e| e.to_id == node_id)
+      .filter_map(|e| by_id.get(e.from_id.as_str()))
+      .map(|u| u.output.clone()).collect();
+    let result = eval_condition(&config, &input.join("\n"));
+    s.conn.execute(
+      "UPDATE canvas_nodes SET status='done', output=?1 WHERE id=?2",
+      params![result.to_string(), node_id]).map_err(|e| e.to_string())?;
+    Ok(result)
+  })
+}
+
+// ---------- 模板导入导出（本地分享，借鉴 Dify/ComfyUI 工作流 JSON） ----------
+#[tauri::command]
+pub fn agentos_canvas_export(app: AppHandle, project_id: String) -> Result<String, String> {
+  with_store(&app, |s| {
+    let project = load_project(s, &project_id)?;
+    // 导出脱敏：节点去账号标识、config/vars 过敏感键与路径脱敏，内嵌溯源块。
+    let nodes: Vec<serde_json::Value> = load_nodes(s, &project_id)?.iter().map(|n| {
+      let mut v = serde_json::to_value(n).unwrap_or_default();
+      if let Some(obj) = v.as_object_mut() {
+        obj.insert("accountUuid".into(), serde_json::json!(""));
+        let cfg: serde_json::Value = serde_json::from_str(&n.config).unwrap_or_default();
+        obj.insert("config".into(),
+          serde_json::json!(super::round5::sanitize_value(&cfg).to_string()));
+      }
+      super::round5::sanitize_value(&v)
+    }).collect();
+    Ok(serde_json::json!({
+      "agentosCanvas": 1, "title": project.title, "template": project.template,
+      "budgetLimit": project.budget_limit,
+      "nodes": nodes, "edges": load_edges(s, &project_id)?,
+      "vars": super::round5::sanitize_value(
+        &serde_json::to_value(load_vars(s, &project_id)).unwrap_or_default()),
+      "provenance": super::round5::canvas_provenance(s, &project_id)?,
+    }).to_string())
+  })
+}
+
+/// 导入画布 JSON：新项目新节点 id 重映射；子画布引用指向不存在项目时清空待重选。
+pub fn import_canvas(s: &Store, json_text: &str) -> Result<CanvasGraph, String> {
+  let v: serde_json::Value = serde_json::from_str(json_text)
+    .map_err(|e| format!("画布 JSON 解析失败: {e}"))?;
+  if v["agentosCanvas"].as_i64() != Some(1) {
+    return Err("不是 AgentOS 画布导出文件（缺 agentosCanvas:1）".into());
+  }
+  let nodes_in: Vec<CanvasNode> = serde_json::from_value(v["nodes"].clone())
+    .map_err(|e| format!("节点解析失败: {e}"))?;
+  let edges_in: Vec<CanvasEdge> = serde_json::from_value(v["edges"].clone()).unwrap_or_default();
+  if nodes_in.len() > 500 {
+    return Err("节点数量超过 500 上限".into());
+  }
+  for n in &nodes_in {
+    if !NODE_KINDS.contains(&n.kind.as_str()) {
+      return Err(format!("未知节点类型: {}", n.kind));
+    }
+  }
+  let now = now_ms();
+  let project = CanvasProject {
+    id: uuid::Uuid::new_v4().to_string(),
+    title: format!("{}（导入）", v["title"].as_str().unwrap_or("未命名创作")),
+    template: "imported".into(),
+    budget_limit: v["budgetLimit"].as_f64().unwrap_or(0.0),
+    budget_spent: 0.0, viewport: "{\"x\":40,\"y\":40,\"scale\":0.8}".into(),
+    created_at_ms: now, updated_at_ms: now,
+  };
+  s.conn.execute("INSERT INTO canvas_projects VALUES(?1,?2,?3,?4,0,?5,?6,?6)",
+    params![project.id, project.title, project.template, project.budget_limit,
+            project.viewport, now]).map_err(|e| e.to_string())?;
+  let ids: HashMap<String, String> = nodes_in.iter()
+    .map(|n| (n.id.clone(), uuid::Uuid::new_v4().to_string())).collect();
+  for n in &nodes_in {
+    let mut config = n.config.clone();
+    if n.kind == "subcanvas" {
+      if let Some(sub) = subcanvas_ref(&config) {
+        if load_project(s, &sub).is_err() {
+          config = "{}".into(); // 引用失效，待用户重选，不假装可用
+        }
+      }
+    }
+    s.conn.execute(
+      "INSERT INTO canvas_nodes VALUES(?1,?2,?3,?4,?5,?6,?7,'pending','','[]',-1,?8,?9,0,?10,0,?11)",
+      params![ids[&n.id], project.id, n.kind, n.title, n.prompt, n.x, n.y,
+              n.provider_id, n.account_uuid, n.max_retries, config])
+      .map_err(|e| e.to_string())?;
+  }
+  for e in &edges_in {
+    if let (Some(from), Some(to)) = (ids.get(&e.from_id), ids.get(&e.to_id)) {
+      s.conn.execute("INSERT INTO canvas_edges VALUES(?1,?2,?3,?4)",
+        params![uuid::Uuid::new_v4().to_string(), project.id, from, to])
+        .map_err(|e| e.to_string())?;
+    }
+  }
+  if let Ok(vars) = serde_json::from_value::<HashMap<String, String>>(v["vars"].clone()) {
+    s.conn.execute(
+      "INSERT INTO agentos_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+      params![format!("canvas_vars:{}", project.id),
+              serde_json::to_string(&vars).unwrap()]).map_err(|e| e.to_string())?;
+  }
+  Ok(CanvasGraph {
+    nodes: load_nodes(s, &project.id)?,
+    edges: load_edges(s, &project.id)?,
+    project,
+  })
+}
+
+#[tauri::command]
+pub fn agentos_canvas_import(app: AppHandle, json_text: String) -> Result<CanvasGraph, String> {
+  with_store(&app, |s| import_canvas(s, &json_text))
+}
+
+#[cfg(test)]
+mod import_tests {
+  use super::*;
+
+  #[test]
+  fn canvas_import_remaps_and_validates() {
+    let s = Store::open_memory().unwrap();
+    let json = r#"{"agentosCanvas":1,"title":"短片","budgetLimit":5,
+      "nodes":[{"id":"a","projectId":"old","kind":"text","title":"脚本","prompt":"写",
+        "x":0,"y":0,"status":"done","output":"旧","candidates":[],"selected":-1,
+        "providerId":"","accountUuid":"","retries":0,"maxRetries":2,"cost":0,"config":"{}"},
+       {"id":"b","projectId":"old","kind":"export","title":"导出","prompt":"",
+        "x":300,"y":0,"status":"done","output":"","candidates":[],"selected":-1,
+        "providerId":"","accountUuid":"","retries":0,"maxRetries":2,"cost":0,"config":"{}"}],
+      "edges":[{"id":"e1","projectId":"old","fromId":"a","toId":"b"}],
+      "vars":{"topic":"新能源"}}"#;
+    let g = import_canvas(&s, json).unwrap();
+    assert_eq!(g.nodes.len(), 2);
+    assert!(g.nodes.iter().all(|n| n.status == "pending" && n.id != "a"));
+    assert_eq!(g.edges.len(), 1);
+    assert_eq!(load_vars(&s, &g.project.id)["topic"], "新能源");
+    assert!(import_canvas(&s, "{}").is_err());
+    assert!(import_canvas(&s, "not json").is_err());
+  }
+}
+
+/// 动态扇出拆分纯逻辑：config.items 数组优先，否则按上游产物逐行拆分；
+/// 上限 20 路，空项过滤。
+pub fn fanout_items(config: &str, upstream: &str) -> Vec<String> {
+  let v: serde_json::Value = serde_json::from_str(config).unwrap_or_default();
+  let from_cfg: Vec<String> = v["items"].as_array()
+    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+      .filter(|s| !s.is_empty()).collect())
+    .unwrap_or_default();
+  let items = if from_cfg.is_empty() {
+    upstream.lines().map(|l| l.trim().trim_start_matches(['-', '*', ' ']).to_string())
+      .filter(|l| !l.is_empty()).collect::<Vec<_>>()
+  } else { from_cfg };
+  items.into_iter().take(20).collect()
+}
+
+#[tauri::command]
+pub fn agentos_canvas_fanout_items(config: String, upstream: String) -> Vec<String> {
+  fanout_items(&config, &upstream)
+}
+
+#[cfg(test)]
+mod fanout_tests {
+  use super::*;
+  #[test]
+  fn fanout_split_config_and_lines() {
+    assert_eq!(fanout_items("{\"items\":[\"a\",\" b \",\"\"]}", ""),
+               vec!["a", "b"]);
+    assert_eq!(fanout_items("{}", "- 第一\n- 第二\n\n第三"),
+               vec!["第一", "第二", "第三"]);
+    assert_eq!(fanout_items("{}", &(0..30).map(|i| i.to_string())
+      .collect::<Vec<_>>().join("\n")).len(), 20);
+  }
+}
+
+/// 分组折叠为子画布（借鉴 ComfyUI Subgraph 形态，独立实现）：
+/// config.group 相同的节点复制为新项目，原位置留一个 subcanvas 节点，
+/// 外部入边/出边改接到该节点，组内边随迁。
+pub fn group_to_subcanvas(s: &Store, project_id: &str, group: &str)
+  -> Result<CanvasGraph, String> {
+  if group.trim().is_empty() {
+    return Err("分组名不能为空".into());
+  }
+  let nodes = load_nodes(s, project_id)?;
+  let edges = load_edges(s, project_id)?;
+  let in_group: Vec<&CanvasNode> = nodes.iter().filter(|n| {
+    serde_json::from_str::<serde_json::Value>(&n.config)
+      .map(|v| v["group"].as_str() == Some(group)).unwrap_or(false)
+  }).collect();
+  if in_group.is_empty() {
+    return Err(format!("分组「{group}」没有节点"));
+  }
+  let now = now_ms();
+  let sub = CanvasProject {
+    id: uuid::Uuid::new_v4().to_string(),
+    title: format!("子画布·{group}"), template: "subgraph".into(),
+    budget_limit: 0.0, budget_spent: 0.0,
+    viewport: "{\"x\":40,\"y\":40,\"scale\":0.8}".into(),
+    created_at_ms: now, updated_at_ms: now,
+  };
+  s.conn.execute("INSERT INTO canvas_projects VALUES(?1,?2,?3,0,0,?4,?5,?5)",
+    params![sub.id, sub.title, sub.template, sub.viewport, now])
+    .map_err(|e| e.to_string())?;
+  let ids: HashMap<String, String> = in_group.iter()
+    .map(|n| (n.id.clone(), uuid::Uuid::new_v4().to_string())).collect();
+  for n in &in_group {
+    s.conn.execute(
+      "INSERT INTO canvas_nodes VALUES(?1,?2,?3,?4,?5,?6,?7,'pending','','[]',-1,?8,?9,0,?10,0,?11)",
+      params![ids[&n.id], sub.id, n.kind, n.title, n.prompt, n.x, n.y,
+              n.provider_id, n.account_uuid, n.max_retries, n.config])
+      .map_err(|e| e.to_string())?;
+  }
+  for e in &edges {
+    if let (Some(f), Some(t)) = (ids.get(&e.from_id), ids.get(&e.to_id)) {
+      s.conn.execute("INSERT INTO canvas_edges VALUES(?1,?2,?3,?4)",
+        params![uuid::Uuid::new_v4().to_string(), sub.id, f, t])
+        .map_err(|e| e.to_string())?;
+    }
+  }
+  let (cx, cy) = (in_group.iter().map(|n| n.x).sum::<f64>() / in_group.len() as f64,
+                  in_group.iter().map(|n| n.y).sum::<f64>() / in_group.len() as f64);
+  let holder_id = uuid::Uuid::new_v4().to_string();
+  s.conn.execute(
+    "INSERT INTO canvas_nodes VALUES(?1,?2,'subcanvas',?3,'',?4,?5,'pending','','[]',-1,'','',0,2,0,?6)",
+    params![holder_id, project_id, format!("子画布·{group}"), cx, cy,
+            serde_json::json!({"subProjectId": sub.id}).to_string()])
+    .map_err(|e| e.to_string())?;
+  for e in &edges {
+    let from_in = ids.contains_key(&e.from_id);
+    let to_in = ids.contains_key(&e.to_id);
+    if from_in == to_in { continue; }
+    let (from, to) = if from_in {
+      (holder_id.clone(), e.to_id.clone())
+    } else {
+      (e.from_id.clone(), holder_id.clone())
+    };
+    s.conn.execute("INSERT INTO canvas_edges VALUES(?1,?2,?3,?4)",
+      params![uuid::Uuid::new_v4().to_string(), project_id, from, to])
+      .map_err(|e| e.to_string())?;
+  }
+  for n in &in_group {
+    s.conn.execute("DELETE FROM canvas_nodes WHERE id=?1", params![n.id])
+      .map_err(|e| e.to_string())?;
+  }
+  s.conn.execute(
+    "DELETE FROM canvas_edges WHERE project_id=?1 AND (from_id NOT IN      (SELECT id FROM canvas_nodes WHERE project_id=?1) OR to_id NOT IN      (SELECT id FROM canvas_nodes WHERE project_id=?1))",
+    params![project_id]).map_err(|e| e.to_string())?;
+  Ok(CanvasGraph {
+    project: load_project(s, project_id)?,
+    nodes: load_nodes(s, project_id)?,
+    edges: load_edges(s, project_id)?,
+  })
+}
+
+#[tauri::command]
+pub fn agentos_canvas_group_to_subcanvas(
+  app: AppHandle, project_id: String, group: String,
+) -> Result<CanvasGraph, String> {
+  with_store(&app, |s| group_to_subcanvas(s, &project_id, &group))
+}
+
+#[cfg(test)]
+mod subgraph_tests {
+  use super::*;
+  #[test]
+  fn group_collapses_to_subcanvas_with_rewired_edges() {
+    let s = Store::open_memory().unwrap();
+    s.conn.execute("INSERT INTO canvas_projects VALUES('p','P','t',0,0,'{}',0,0)", [])
+      .unwrap();
+    let mk = |id: &str, group: &str| {
+      s.conn.execute(
+        "INSERT INTO canvas_nodes VALUES(?1,'p','text',?1,'',0,0,'pending','','[]',-1,'','',0,2,0,?2)",
+        params![id, serde_json::json!({"group": group}).to_string()]).unwrap();
+    };
+    mk("a", ""); mk("b", "g1"); mk("c", "g1"); mk("d", "");
+    for (id, f, t) in [("e1", "a", "b"), ("e2", "b", "c"), ("e3", "c", "d")] {
+      s.conn.execute("INSERT INTO canvas_edges VALUES(?1,'p',?2,?3)",
+        params![id, f, t]).unwrap();
+    }
+    let g = group_to_subcanvas(&s, "p", "g1").unwrap();
+    assert_eq!(g.nodes.len(), 3); // a, holder, d
+    let holder = g.nodes.iter().find(|n| n.kind == "subcanvas").unwrap();
+    assert_eq!(g.edges.len(), 2);
+    assert!(g.edges.iter().any(|e| e.from_id == "a" && e.to_id == holder.id));
+    assert!(g.edges.iter().any(|e| e.from_id == holder.id && e.to_id == "d"));
+    let sub_id = subcanvas_ref(&holder.config).unwrap();
+    assert_eq!(load_nodes(&s, &sub_id).unwrap().len(), 2);
+    assert_eq!(load_edges(&s, &sub_id).unwrap().len(), 1);
+    assert!(group_to_subcanvas(&s, "p", "nope").is_err());
+  }
+}
+
+// ---------- 确定性节点：模板转换 / 聚合（借鉴 Dify 模板转换、n8n Aggregate 形态） ----------
+pub fn apply_transform(template: &str, input: &str, vars: &std::collections::HashMap<String, String>) -> String {
+  let mut out = template.replace("{{input}}", input);
+  out = substitute_vars(&out, vars);
+  if template.trim().is_empty() { input.to_string() } else { out }
+}
+
+pub fn aggregate_outputs(outputs: &[String], mode: &str) -> String {
+  match mode {
+    "json_array" => serde_json::to_string(outputs).unwrap_or_else(|_| "[]".into()),
+    "numbered" => outputs.iter().enumerate()
+      .map(|(i, o)| format!("{}. {}", i + 1, o)).collect::<Vec<_>>().join("\n\n"),
+    "first_nonempty" => outputs.iter().find(|o| !o.trim().is_empty())
+      .cloned().unwrap_or_default(),
+    _ => outputs.join("\n\n"),
+  }
+}
+
+fn upstream_outputs(s: &Store, node_id: &str) -> Result<(CanvasNode, Vec<String>), String> {
+  let (project_id,): (String,) = s.conn.query_row(
+    "SELECT project_id FROM canvas_nodes WHERE id=?1", params![node_id],
+    |r| Ok((r.get(0)?,))).map_err(|_| "节点不存在".to_string())?;
+  let nodes = load_nodes(s, &project_id)?;
+  let edges = load_edges(s, &project_id)?;
+  let node = nodes.iter().find(|n| n.id == node_id).cloned()
+    .ok_or("节点不存在")?;
+  let outputs = edges.iter().filter(|e| e.to_id == node_id)
+    .filter_map(|e| nodes.iter().find(|u| u.id == e.from_id))
+    .map(|u| u.output.clone()).collect();
+  Ok((node, outputs))
+}
+
+/// transform/aggregate/classify/extract 节点后端求值（不调用账号，
+/// 确定性执行；classify 的 account 模式由前端派发后走 classify_reply）。
+/// 结果按 config.outputVar 写回变量总线，extract/json_merge 的标量字段
+/// 同时逐个写为同名变量，供下游 {{字段}} 引用。
+#[tauri::command]
+pub fn agentos_canvas_eval_deterministic(app: AppHandle, node_id: String) -> Result<String, String> {
+  with_store(&app, |s| {
+    let (node, outputs) = upstream_outputs(s, &node_id)?;
+    let cfg: serde_json::Value = serde_json::from_str(&node.config).unwrap_or_default();
+    let mut vars = load_vars(s, &node.project_id);
+    let input = if outputs.iter().all(|o| o.trim().is_empty()) {
+      substitute_vars(&node.prompt, &vars)
+    } else { outputs.join("\n\n") };
+    let out = match node.kind.as_str() {
+      "transform" => apply_transform(&node.prompt, &outputs.join("\n\n"), &vars),
+      "aggregate" => {
+        let nodes = load_nodes(s, &node.project_id)?;
+        let edges = load_edges(s, &node.project_id)?;
+        let mut labeled: Vec<(String, String)> = edges.iter()
+          .filter(|e| e.to_id == node_id)
+          .filter_map(|e| nodes.iter().find(|u| u.id == e.from_id))
+          .map(|u| (u.title.clone(), u.output.clone())).collect();
+        if let Some(srcs) = cfg["sources"].as_array() {
+          for src in srcs.iter().filter_map(|v| v.as_str()) {
+            match vars.get(src) {
+              Some(v) => labeled.push((src.to_string(), v.clone())),
+              None => return Err(format!(
+                "聚合来源变量 {{{{{src}}}}} 未定义（变量总线中不存在）")),
+            }
+          }
+        }
+        aggregate_vars(&labeled,
+          cfg["aggregateMode"].as_str().unwrap_or("join"),
+          cfg["conflict"].as_str().unwrap_or("last"),
+          cfg["separator"].as_str().unwrap_or("\n\n"))?
+      }
+      "classify" => {
+        if cfg["mode"].as_str() == Some("account") {
+          return Err("classify 节点为 account 模式，需前端派发已登录账号（无账号不假装分类）".into());
+        }
+        classify_text(&node.config, &input)?.to_string()
+      }
+      "extract" => extract_params(&node.config, &input)?.to_string(),
+      other => return Err(format!("节点类型 {other} 不是确定性节点")),
+    };
+    // 写回变量总线
+    let default_var = match node.kind.as_str() {
+      "classify" => "category", "extract" => "params",
+      "aggregate" => "merged", _ => "",
+    };
+    let out_var = cfg["outputVar"].as_str().unwrap_or(default_var);
+    if !out_var.is_empty() {
+      if node.kind == "classify" {
+        vars.insert(out_var.to_string(), classify_category(&out));
+      } else {
+        vars.insert(out_var.to_string(), out.clone());
+      }
+      if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) {
+        if let Some(obj) = v.as_object() {
+          for (k, val) in obj {
+            if val.is_string() || val.is_number() || val.is_boolean() {
+              vars.insert(k.clone(), match val {
+                serde_json::Value::String(t) => t.clone(),
+                other => other.to_string(),
+              });
+            }
+          }
+        }
+      }
+      s.conn.execute(
+        "INSERT INTO agentos_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+        params![format!("canvas_vars:{}", node.project_id),
+                serde_json::to_string(&vars).unwrap()])
+        .map_err(|e| e.to_string())?;
+    }
+    s.conn.execute("UPDATE canvas_nodes SET status='done', output=?1 WHERE id=?2",
+      params![out, node_id]).map_err(|e| e.to_string())?;
+    Ok(out)
+  })
+}
+
+/// 局部执行：重置某节点及其全部下游（借鉴 ComfyUI 局部执行/n8n 单步重跑形态），
+/// 上游 done 保留（指纹缓存等价语义：未变上游不重跑）。
+#[tauri::command]
+pub fn agentos_canvas_reset_downstream(
+  app: AppHandle, project_id: String, node_id: String,
+) -> Result<usize, String> {
+  with_store(&app, |s| {
+    let nodes = load_nodes(s, &project_id)?;
+    let edges = load_edges(s, &project_id)?;
+    if !nodes.iter().any(|n| n.id == node_id) {
+      return Err("节点不存在".into());
+    }
+    let mut ids = vec![node_id];
+    let mut i = 0;
+    while i < ids.len() {
+      let cur = ids[i].clone();
+      for e in &edges {
+        if e.from_id == cur && !ids.contains(&e.to_id) {
+          ids.push(e.to_id.clone());
+        }
+      }
+      i += 1;
+    }
+    for id in &ids {
+      // Pin 节点不重置，保留固定输出
+      let pinned = nodes.iter().find(|n| &n.id == id)
+        .map(|n| serde_json::from_str::<serde_json::Value>(&n.config)
+          .map(|v| v["pinned"].as_bool() == Some(true)).unwrap_or(false))
+        .unwrap_or(false);
+      if !pinned {
+        s.conn.execute(
+          "UPDATE canvas_nodes SET status='pending', retries=0 WHERE id=?1",
+          params![id]).map_err(|e| e.to_string())?;
+      }
+    }
+    Ok(ids.len())
+  })
+}
+
+#[cfg(test)]
+mod deterministic_tests {
+  use super::*;
+  #[test]
+  fn transform_and_aggregate() {
+    let vars = std::collections::HashMap::from([("topic".to_string(), "新能源".to_string())]);
+    assert_eq!(apply_transform("主题{{topic}}：{{input}}", "结论", &vars),
+               "主题新能源：结论");
+    assert_eq!(apply_transform("", "原文", &vars), "原文");
+    let outs = vec!["a".to_string(), "b".to_string()];
+    assert_eq!(aggregate_outputs(&outs, "numbered"), "1. a\n\n2. b");
+    assert_eq!(aggregate_outputs(&outs, "json_array"), "[\"a\",\"b\"]");
+    assert_eq!(aggregate_outputs(&["".into(), "x".into()], "first_nonempty"), "x");
+  }
+}
+
+// ---------- 问题分类 / 参数提取（借鉴 Dify 问题分类与参数提取形态） ----------
+
+/// classify config: {"categories":[{"name":"售后","keywords":["退款"],
+/// "weight":1}],"defaultCategory":"其他","mode":"rule|account",
+/// "outputVar":"category"}。规则模式确定性打分：命中关键词计 weight，
+/// 置信 = 最高分/总分（无命中 0 且落 defaultCategory）。
+pub fn classify_text(config: &str, input: &str) -> Result<serde_json::Value, String> {
+  let cfg: serde_json::Value = serde_json::from_str(config)
+    .map_err(|e| format!("classify config 不是合法 JSON: {e}"))?;
+  let cats = cfg["categories"].as_array()
+    .filter(|a| !a.is_empty())
+    .ok_or("classify 节点未配置 categories（至少一个类别）")?;
+  let mut scores = serde_json::Map::new();
+  let mut matched = serde_json::Map::new();
+  let (mut best, mut best_score, mut total) = (String::new(), 0.0f64, 0.0f64);
+  let mut tie = false;
+  for c in cats {
+    let name = c["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() { return Err("classify 类别缺少 name".into()); }
+    let weight = c["weight"].as_f64().unwrap_or(1.0);
+    let hits: Vec<String> = c["keywords"].as_array().map(|ks| ks.iter()
+      .filter_map(|k| k.as_str()).filter(|k| !k.is_empty() && input.contains(k))
+      .map(|k| k.to_string()).collect()).unwrap_or_default();
+    let score = hits.len() as f64 * weight;
+    total += score;
+    if score > best_score { best = name.into(); best_score = score; tie = false; }
+    else if score == best_score && score > 0.0 { tie = true; }
+    scores.insert(name.into(), serde_json::json!(score));
+    matched.insert(name.into(), serde_json::json!(hits));
+  }
+  let default_cat = cfg["defaultCategory"].as_str().unwrap_or("其他");
+  let (category, confidence, explanation) = if best_score <= 0.0 {
+    (default_cat.to_string(), 0.0,
+     format!("未命中任何类别关键词，落默认类别「{default_cat}」"))
+  } else {
+    (best.clone(), best_score / total,
+     format!("命中「{best}」关键词 {}，得分 {best_score}/{total}{}",
+       matched[&best].to_string(), if tie { "（与其它类别并列，取靠前者）" } else { "" }))
+  };
+  Ok(serde_json::json!({"category": category, "confidence": confidence,
+    "scores": scores, "matched": matched, "explanation": explanation,
+    "mode": "rule"}))
+}
+
+pub fn classify_category(output: &str) -> String {
+  serde_json::from_str::<serde_json::Value>(output).ok()
+    .and_then(|v| v["category"].as_str().map(|s| s.to_string()))
+    .unwrap_or_else(|| output.trim().to_string())
+}
+
+/// account 模式：校验账号回复确实选了预设类别之一，否则明确报错。
+pub fn classify_reply(config: &str, reply: &str) -> Result<serde_json::Value, String> {
+  let cfg: serde_json::Value = serde_json::from_str(config)
+    .map_err(|e| format!("classify config 不是合法 JSON: {e}"))?;
+  let cats = cfg["categories"].as_array()
+    .filter(|a| !a.is_empty()).ok_or("classify 节点未配置 categories")?;
+  let names: Vec<&str> = cats.iter()
+    .filter_map(|c| c["name"].as_str()).collect();
+  // 优先 JSON {"category":"..."}，其次回复中出现的类别名（最早出现者）
+  let picked = serde_json::from_str::<serde_json::Value>(
+      reply.trim().trim_start_matches("```json").trim_start_matches("```")
+        .trim_end_matches("```").trim()).ok()
+    .and_then(|v| v["category"].as_str().map(|s| s.to_string()))
+    .filter(|c| names.contains(&c.as_str()))
+    .or_else(|| names.iter()
+      .filter_map(|n| reply.find(n).map(|i| (i, n.to_string())))
+      .min_by_key(|(i, _)| *i).map(|(_, n)| n));
+  match picked {
+    Some(category) => Ok(serde_json::json!({"category": category,
+      "confidence": 1.0, "scores": {}, "matched": {},
+      "explanation": "账号派发分类，回复已校验为预设类别", "mode": "account"})),
+    None => Err(format!(
+      "账号回复未选出预设类别（{}），不假装分类。回复摘要：{}",
+      names.join("/"), reply.chars().take(120).collect::<String>())),
+  }
+}
+
+#[tauri::command]
+pub fn agentos_classify_text(config: String, input: String)
+  -> Result<String, String> {
+  Ok(classify_text(&config, &input)?.to_string())
+}
+
+#[tauri::command]
+pub fn agentos_classify_reply(config: String, reply: String)
+  -> Result<String, String> {
+  Ok(classify_reply(&config, &reply)?.to_string())
+}
+
+/// 轻量捕获：pattern 形如 `城市[:：]\s*(.+)` / `金额([0-9.]+)元`。
+/// 只支持一个捕获组与字面量前后缀（[:：] 等字符类按任一字符处理），
+/// 复杂正则不假装支持——无捕获组时回退键值模式。
+pub fn capture_lite(pattern: &str, text: &str) -> Option<String> {
+  let open = pattern.find('(')?;
+  let close = pattern[open..].find(')').map(|i| open + i)?;
+  let group = &pattern[open + 1..close];
+  let prefix = &pattern[..open];
+  let suffix = &pattern[close + 1..];
+  // 前缀候选：展开首个字符类、去掉 \s* 等转义记号，取字面量核心
+  let mut cores: Vec<String> = vec![String::new()];
+  let mut chars = prefix.chars().peekable();
+  while let Some(c) = chars.next() {
+    match c {
+      '[' => {
+        let cls: String = chars.by_ref().take_while(|&x| x != ']').collect();
+        cores = cores.iter().flat_map(|base| cls.chars()
+          .map(|x| format!("{base}{x}")).collect::<Vec<_>>()).collect();
+      }
+      '\\' => { let _ = chars.next(); }
+      '*' | '+' | '?' => {}
+      _ => for base in cores.iter_mut() { base.push(c); },
+    }
+    if cores.len() > 16 { break; }
+  }
+  for core in cores.iter().filter(|c| !c.trim().is_empty()) {
+    if let Some(pos) = text.find(core.as_str()) {
+      let rest = text[pos + core.len()..].trim_start_matches(
+        |c: char| c.is_whitespace() || c == ':' || c == '：' || c == '=');
+      let end = if !suffix.is_empty() {
+        rest.find(suffix).unwrap_or(rest.len())
+      } else {
+        rest.find('\n').unwrap_or(rest.len())
+      };
+      let mut val = rest[..end].trim().trim_end_matches(['，', ',', '。', ';', '；'])
+        .to_string();
+      if group.contains("0-9") || group.contains("\\d") {
+        val = val.chars().skip_while(|c| !(c.is_ascii_digit() || *c == '-'))
+          .take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+      }
+      if !val.is_empty() { return Some(val); }
+    }
+  }
+  None
+}
+
+fn kv_lookup(text: &str, keys: &[String]) -> Option<String> {
+  for key in keys {
+    for sep in [":", "：", "=", "是"] {
+      if let Some(pos) = text.find(&format!("{key}{sep}")) {
+        let rest = &text[pos + key.len() + sep.len()..];
+        let end = rest.find(['\n', '，', ',', '。', ';', '；'])
+          .unwrap_or(rest.len());
+        let val = rest[..end].trim().trim_matches(['"', '“', '”', '\'']);
+        if !val.is_empty() { return Some(val.to_string()); }
+      }
+    }
+  }
+  None
+}
+
+/// extract config: {"fields":[{"name":"city","type":"string|number|bool",
+/// "required":true,"pattern":"城市[:：]\\s*(.+)","aliases":["城市"],
+/// "default":""}],"outputVar":"params"}。提取顺序：输入中 JSON 对象 →
+/// pattern 捕获 → 键值（name/aliases + :/：/=/是）。必填缺失或类型
+/// 转换失败明确报错并列出字段。
+pub fn extract_params(config: &str, input: &str) -> Result<serde_json::Value, String> {
+  let cfg: serde_json::Value = serde_json::from_str(config)
+    .map_err(|e| format!("extract config 不是合法 JSON: {e}"))?;
+  let fields = cfg["fields"].as_array()
+    .filter(|a| !a.is_empty())
+    .ok_or("extract 节点未配置 fields（至少一个字段）")?;
+  // 输入内嵌 JSON（容忍围栏/前后闲话，取首个 {...}）
+  let embedded: Option<serde_json::Value> = input.find('{').and_then(|a| {
+    input.rfind('}').and_then(|b| serde_json::from_str(&input[a..=b]).ok())
+  });
+  let mut out = serde_json::Map::new();
+  let mut missing: Vec<String> = vec![];
+  for f in fields {
+    let name = f["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() { return Err("extract 字段缺少 name".into()); }
+    let ty = f["type"].as_str().unwrap_or("string");
+    let required = f["required"].as_bool().unwrap_or(false);
+    let mut keys = vec![name.to_string()];
+    if let Some(al) = f["aliases"].as_array() {
+      keys.extend(al.iter().filter_map(|a| a.as_str().map(|s| s.to_string())));
+    }
+    let raw: Option<serde_json::Value> = embedded.as_ref()
+      .and_then(|v| keys.iter().find_map(|k| v.get(k).cloned()))
+      .filter(|v| !v.is_null())
+      .or_else(|| f["pattern"].as_str()
+        .and_then(|pat| capture_lite(pat, input))
+        .map(serde_json::Value::String))
+      .or_else(|| kv_lookup(input, &keys).map(serde_json::Value::String))
+      .or_else(|| f.get("default").cloned().filter(|v| !v.is_null()));
+    let Some(raw) = raw else {
+      if required { missing.push(name.to_string()); }
+      continue;
+    };
+    let coerced = match ty {
+      "number" => match &raw {
+        serde_json::Value::Number(n) => Ok(serde_json::json!(n)),
+        serde_json::Value::String(t) => t.trim().trim_matches([',', '，'])
+          .parse::<f64>().map(|n| serde_json::json!(n))
+          .map_err(|_| format!("字段「{name}」值「{t}」不是数字")),
+        other => Err(format!("字段「{name}」值 {other} 不是数字")),
+      },
+      "bool" => match &raw {
+        serde_json::Value::Bool(b) => Ok(serde_json::json!(b)),
+        serde_json::Value::String(t) => match t.trim() {
+          "true" | "是" | "yes" | "1" => Ok(serde_json::json!(true)),
+          "false" | "否" | "no" | "0" => Ok(serde_json::json!(false)),
+          _ => Err(format!("字段「{name}」值「{t}」不是布尔")),
+        },
+        other => Err(format!("字段「{name}」值 {other} 不是布尔")),
+      },
+      _ => Ok(match &raw {
+        serde_json::Value::String(t) => serde_json::json!(t.trim()),
+        other => serde_json::json!(other.to_string()),
+      }),
+    }?;
+    out.insert(name.to_string(), coerced);
+  }
+  if !missing.is_empty() {
+    return Err(format!("参数提取缺少必填字段：{}（输入中未找到，不假装补齐）",
+      missing.join("、")));
+  }
+  Ok(serde_json::Value::Object(out))
+}
+
+#[tauri::command]
+pub fn agentos_extract_params(config: String, input: String)
+  -> Result<String, String> {
+  Ok(extract_params(&config, &input)?.to_string())
+}
+
+// ---------- 变量聚合（借鉴 Dify 变量聚合形态） ----------
+
+/// 多上游/变量按策略合并。mode: first_nonempty|concat|list|json_merge|
+/// join|numbered|json_array；json_merge 冲突策略 conflict:
+/// first|last|error|concat（数组拼接、标量以 separator 连接）。
+pub fn aggregate_vars(
+  values: &[(String, String)], mode: &str, conflict: &str, separator: &str,
+) -> Result<String, String> {
+  let texts: Vec<String> = values.iter().map(|(_, v)| v.clone()).collect();
+  match mode {
+    "first_nonempty" => Ok(texts.iter().find(|t| !t.trim().is_empty())
+      .cloned().unwrap_or_default()),
+    "concat" | "join" => Ok(texts.iter().filter(|t| !t.trim().is_empty())
+      .cloned().collect::<Vec<_>>().join(separator)),
+    "list" | "json_array" => Ok(serde_json::to_string(
+      &texts.iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>())
+      .unwrap_or_else(|_| "[]".into())),
+    "numbered" => Ok(aggregate_outputs(&texts, "numbered")),
+    "json_merge" => {
+      let mut merged = serde_json::Map::new();
+      for (label, text) in values {
+        if text.trim().is_empty() { continue; }
+        let v: serde_json::Value = serde_json::from_str(text.trim())
+          .map_err(|_| format!("聚合来源「{label}」不是合法 JSON，json_merge 无法合并"))?;
+        let obj = v.as_object()
+          .ok_or_else(|| format!("聚合来源「{label}」不是 JSON 对象"))?;
+        for (k, val) in obj {
+          match merged.get(k) {
+            None => { merged.insert(k.clone(), val.clone()); }
+            Some(existing) => match conflict {
+              "first" => {}
+              "error" => return Err(format!(
+                "变量聚合键冲突：「{k}」（来源「{label}」，冲突策略 error）")),
+              "concat" => {
+                let joined = match (existing, val) {
+                  (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
+                    let mut all = a.clone(); all.extend(b.iter().cloned());
+                    serde_json::Value::Array(all)
+                  }
+                  _ => serde_json::json!(format!("{}{}{}",
+                    existing.as_str().map(|s| s.to_string())
+                      .unwrap_or_else(|| existing.to_string()),
+                    separator,
+                    val.as_str().map(|s| s.to_string())
+                      .unwrap_or_else(|| val.to_string()))),
+                };
+                merged.insert(k.clone(), joined);
+              }
+              _ => { merged.insert(k.clone(), val.clone()); } // last
+            },
+          }
+        }
+      }
+      Ok(serde_json::Value::Object(merged).to_string())
+    }
+    other => Err(format!(
+      "未知聚合方式 {other}（first_nonempty/concat/list/json_merge/join/numbered/json_array）")),
+  }
+}
+
+#[cfg(test)]
+mod classify_extract_tests {
+  use super::*;
+  const CLS: &str = r#"{"categories":[
+    {"name":"售后","keywords":["退款","故障"],"weight":2},
+    {"name":"商机","keywords":["采购","报价"]}],"defaultCategory":"其他"}"#;
+
+  #[test]
+  fn classify_rules_confidence_and_default() {
+    let v = classify_text(CLS, "设备故障想退款").unwrap();
+    assert_eq!(v["category"], "售后");
+    assert_eq!(v["confidence"], 1.0);
+    let v2 = classify_text(CLS, "想采购，顺便问故障").unwrap();
+    assert_eq!(v2["category"], "售后"); // 故障 weight2 > 采购 weight1
+    assert!((v2["confidence"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
+    let v3 = classify_text(CLS, "你好").unwrap();
+    assert_eq!(v3["category"], "其他");
+    assert_eq!(v3["confidence"], 0.0);
+    assert!(classify_text("{}", "x").is_err());
+    assert_eq!(classify_category(&v.to_string()), "售后");
+  }
+
+  #[test]
+  fn classify_reply_validates_category() {
+    assert_eq!(classify_reply(CLS, "{\"category\":\"商机\"}").unwrap()["category"], "商机");
+    assert_eq!(classify_reply(CLS, "我认为是售后问题").unwrap()["category"], "售后");
+    assert!(classify_reply(CLS, "无法判断").is_err());
+  }
+
+  #[test]
+  fn extract_kv_pattern_json_and_required() {
+    let cfg = r#"{"fields":[
+      {"name":"city","required":true,"aliases":["城市"]},
+      {"name":"amount","type":"number","required":true,"pattern":"金额([0-9.]+)元"},
+      {"name":"urgent","type":"bool","aliases":["加急"],"default":false}]}"#;
+    let v = extract_params(cfg, "城市：上海，金额1200.5元").unwrap();
+    assert_eq!(v["city"], "上海");
+    assert_eq!(v["amount"], 1200.5);
+    assert_eq!(v["urgent"], false);
+    let v2 = extract_params(cfg, "结果 {\"city\":\"北京\",\"amount\":88,\"urgent\":true}").unwrap();
+    assert_eq!(v2["city"], "北京");
+    assert_eq!(v2["urgent"], true);
+    let err = extract_params(cfg, "城市：上海").unwrap_err();
+    assert!(err.contains("amount"), "{err}");
+    assert!(extract_params(cfg, "城市：上海，金额abc元").is_err());
+  }
+
+  #[test]
+  fn aggregate_strategies_and_conflicts() {
+    let vals = vec![("a".into(), "".into()), ("b".into(), "x".into()),
+                    ("c".into(), "y".into())];
+    assert_eq!(aggregate_vars(&vals, "first_nonempty", "last", "\n").unwrap(), "x");
+    assert_eq!(aggregate_vars(&vals, "concat", "last", "|").unwrap(), "x|y");
+    assert_eq!(aggregate_vars(&vals, "list", "last", "\n").unwrap(), "[\"x\",\"y\"]");
+    let jsons = vec![("a".into(), "{\"k\":\"1\",\"n\":1}".into()),
+                     ("b".into(), "{\"k\":\"2\",\"m\":2}".into())];
+    let last: serde_json::Value = serde_json::from_str(
+      &aggregate_vars(&jsons, "json_merge", "last", "|").unwrap()).unwrap();
+    assert_eq!(last["k"], "2"); assert_eq!(last["n"], 1); assert_eq!(last["m"], 2);
+    let first: serde_json::Value = serde_json::from_str(
+      &aggregate_vars(&jsons, "json_merge", "first", "|").unwrap()).unwrap();
+    assert_eq!(first["k"], "1");
+    let cat: serde_json::Value = serde_json::from_str(
+      &aggregate_vars(&jsons, "json_merge", "concat", "|").unwrap()).unwrap();
+    assert_eq!(cat["k"], "1|2");
+    assert!(aggregate_vars(&jsons, "json_merge", "error", "|").is_err());
+    assert!(aggregate_vars(&vals, "json_merge", "last", "\n").is_err());
+    assert!(aggregate_vars(&vals, "nope", "last", "\n").is_err());
+  }
+
+  #[test]
+  fn classify_branch_skip() {
+    let mk = |id: &str, kind: &str, status: &str, out: &str, cfg: &str| CanvasNode {
+      id: id.into(), project_id: "p".into(), kind: kind.into(), title: id.into(),
+      prompt: String::new(), x: 0.0, y: 0.0, status: status.into(), output: out.into(),
+      candidates: vec![], selected: -1, provider_id: String::new(),
+      account_uuid: String::new(), retries: 0, max_retries: 2, cost: 0.0, config: cfg.into(),
+    };
+    let nodes = vec![
+      mk("c", "classify", "done", "{\"category\":\"售后\"}", "{}"),
+      mk("a", "text", "pending", "", "{\"when\":\"售后\"}"),
+      mk("b", "text", "pending", "", "{\"when\":\"商机\"}"),
+    ];
+    let edges = vec![
+      CanvasEdge { id: "1".into(), project_id: "p".into(), from_id: "c".into(), to_id: "a".into() },
+      CanvasEdge { id: "2".into(), project_id: "p".into(), from_id: "c".into(), to_id: "b".into() },
+    ];
+    assert_eq!(nodes_to_skip(&nodes, &edges), vec!["b".to_string()]);
   }
 }
