@@ -122,7 +122,21 @@ impl Store {
            started_at_ms INTEGER, finished_at_ms INTEGER, note TEXT);
          CREATE TABLE IF NOT EXISTS canvas_materials(
            id TEXT PRIMARY KEY, project_id TEXT, node_id TEXT, kind TEXT,
-           name TEXT, content TEXT, created_at_ms INTEGER);",
+           name TEXT, content TEXT, created_at_ms INTEGER);
+         CREATE TABLE IF NOT EXISTS account_pool(
+           id TEXT PRIMARY KEY, provider_id TEXT, account_uuid TEXT, label TEXT,
+           enabled INTEGER, fail_count INTEGER, cooldown_until_ms INTEGER,
+           last_ok_ms INTEGER, last_fail_ms INTEGER, note TEXT);
+         CREATE TABLE IF NOT EXISTS memories(
+           id TEXT PRIMARY KEY, scope TEXT, title TEXT, content TEXT,
+           source_goal_id TEXT, created_at_ms INTEGER);
+         CREATE TABLE IF NOT EXISTS tool_audit(
+           id TEXT PRIMARY KEY, tool TEXT, args TEXT, ok INTEGER, created_at_ms INTEGER);
+         CREATE TABLE IF NOT EXISTS canvas_snapshots(
+           id TEXT PRIMARY KEY, project_id TEXT, label TEXT, graph_json TEXT,
+           created_at_ms INTEGER);
+         CREATE TABLE IF NOT EXISTS trigger_logs(
+           id TEXT PRIMARY KEY, source TEXT, detail TEXT, ok INTEGER, created_at_ms INTEGER);",
       )
       .map_err(|e| e.to_string())
   }

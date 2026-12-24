@@ -2,8 +2,13 @@
   "identifier": "manager-local-only",
   "description": "Grant account management commands strictly to the local manager webview",
   "local": true,
-  "windows": ["main", "manager"],
-  "webviews": ["manager"],
+  "windows": [
+    "main",
+    "manager"
+  ],
+  "webviews": [
+    "manager"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -238,6 +243,39 @@
     "allow-agentos-canvas-runs",
     "allow-agentos-canvas-materials",
     "allow-agentos-canvas-to-goal",
-    "allow-agentos-canvas-from-goal"
+    "allow-agentos-canvas-from-goal",
+    "allow-agentos-pool-list",
+    "allow-agentos-pool-add",
+    "allow-agentos-pool-remove",
+    "allow-agentos-pool-toggle",
+    "allow-agentos-pool-report",
+    "allow-agentos-dispatch-policy-get",
+    "allow-agentos-dispatch-policy-set",
+    "allow-agentos-plan-prompt",
+    "allow-agentos-create-goal-from-plan",
+    "allow-agentos-memory-add",
+    "allow-agentos-memory-list",
+    "allow-agentos-memory-delete",
+    "allow-agentos-memory-search",
+    "allow-agentos-memory-context",
+    "allow-agentos-memory-distill",
+    "allow-agentos-tool-sandbox-get",
+    "allow-agentos-tool-sandbox-set",
+    "allow-agentos-tool-file-list",
+    "allow-agentos-tool-file-read",
+    "allow-agentos-tool-file-write",
+    "allow-agentos-tool-http-get",
+    "allow-agentos-tool-audit-list",
+    "allow-agentos-goal-report",
+    "allow-agentos-overview",
+    "allow-agentos-canvas-snapshot-save",
+    "allow-agentos-canvas-snapshot-list",
+    "allow-agentos-canvas-snapshot-restore",
+    "allow-agentos-canvas-snapshot-delete",
+    "allow-agentos-schedule-list",
+    "allow-agentos-schedule-delete",
+    "allow-agentos-schedule-toggle",
+    "allow-agentos-trigger-log-add",
+    "allow-agentos-trigger-log-list"
   ]
 }

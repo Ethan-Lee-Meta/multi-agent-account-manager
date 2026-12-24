@@ -1,6 +1,7 @@
 //! AgentOS 编排层（阶段0-4）：任务图、事件账本、预算/审批/验证/模板、
 //! 知识库、定时触发。只新增模块，不改 protocol_* 登录实现。
 pub mod canvas;
+pub mod enhance;
 pub mod extra;
 pub mod store;
 
@@ -219,6 +220,32 @@ pub fn builtin_templates() -> Vec<(String, Vec<TemplateNode>)> {
         n("arch", "架构师", "task", "基于需求做技术设计。", &["pm"]),
         n("dev", "开发", "task", "按设计实现。", &["arch"]),
         n("qa", "评审", "verify", "按验收标准评审实现。", &["dev"]),
+      ],
+    ),
+    (
+      "debate".into(),
+      vec![
+        n("pro", "正方论证", "task", "为目标主张做最强论证，给出证据。", &[]),
+        n("con", "反方论证", "task", "为目标主张的反面做最强论证，给出证据与风险。", &[]),
+        n("judge", "裁判裁决", "verify", "比较正反论证，裁决哪方证据更强并给出最终建议。", &["pro", "con"]),
+      ],
+    ),
+    (
+      "vote".into(),
+      vec![
+        n("plan_a", "方案A", "task", "独立给出方案A：做法、成本、风险。", &[]),
+        n("plan_b", "方案B", "task", "独立给出方案B（与常规思路不同）：做法、成本、风险。", &[]),
+        n("plan_c", "方案C", "task", "独立给出方案C（低成本优先）：做法、成本、风险。", &[]),
+        n("vote", "投票汇总", "task", "对三个方案按可行性/成本/风险打分投票，选出胜出方案并说明理由。", &["plan_a", "plan_b", "plan_c"]),
+      ],
+    ),
+    (
+      "score".into(),
+      vec![
+        n("cand_a", "候选1", "task", "独立完成任务，产出候选1。", &[]),
+        n("cand_b", "候选2", "task", "独立完成任务，产出候选2（换一种风格/结构）。", &[]),
+        n("cand_c", "候选3", "task", "独立完成任务，产出候选3（简洁版）。", &[]),
+        n("judge", "评审打分选优", "verify", "按准确性/完整性/可读性给三个候选打分，选出最优并说明。", &["cand_a", "cand_b", "cand_c"]),
       ],
     ),
     (
@@ -740,7 +767,7 @@ mod tests {
   #[test]
   fn templates_expandable() {
     let t = builtin_templates();
-    assert_eq!(t.len(), 4);
+    assert_eq!(t.len(), 7);
     assert!(t.iter().any(|(k, _)| k == "peer"));
   }
 }

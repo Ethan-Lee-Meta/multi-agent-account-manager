@@ -17,12 +17,30 @@ let message = "";
 let kbDocs: KbDoc[] = [];
 let kbHits: KbHit[] = [];
 let dispatching = false;
+type PoolAcc = { id: string; providerId: string; accountUuid: string; label: string;
+  enabled: boolean; failCount: number; cooldownUntilMs: number; note: string };
+type Memory = { id: string; title: string; content: string; createdAtMs: number };
+type Schedule = { id: string; name: string; cron: string; template: string;
+  input: string; enabled: boolean; nextRunMs: number };
+type TriggerLog = { source: string; detail: string; ok: boolean; createdAtMs: number };
+let pool: PoolAcc[] = [];
+let memories: Memory[] = [];
+let schedules: Schedule[] = [];
+let triggerLogs: TriggerLog[] = [];
+let overview: Record<string, number> | null = null;
+let report = "";
+let toolOut = "";
 
 async function refresh(): Promise<void> {
   try {
     goals = await invoke<Goal[]>("agentos_list_goals");
     if (selected) nodes = await invoke<Node[]>("agentos_list_nodes", { goalId: selected });
     kbDocs = await invoke<KbDoc[]>("agentos_kb_list").catch(() => []);
+    pool = await invoke<PoolAcc[]>("agentos_pool_list").catch(() => []);
+    memories = await invoke<Memory[]>("agentos_memory_list").catch(() => []);
+    schedules = await invoke<Schedule[]>("agentos_schedule_list").catch(() => []);
+    triggerLogs = await invoke<TriggerLog[]>("agentos_trigger_log_list", { limit: 20 }).catch(() => []);
+    overview = await invoke<Record<string, number>>("agentos_overview").catch(() => null);
   } catch (e) {
     message = `AgentOS 后端不可用：${String(e)}`;
   }
@@ -55,7 +73,8 @@ function panelHtml(): string {
       <div class="aos-row">
         <select class="aos-select" id="agentos-template" style="flex:1;width:auto">
           <option value="peer">PEER 分析</option><option value="doe">DOE</option>
-          <option value="sop">角色 SOP</option><option value="ppt">PPT 流水线</option>
+          <option value="sop">角色 SOP</option><option value="ppt">PPT 流水线</option><option value="debate">辩论（正反+裁判）</option>
+          <option value="vote">投票选方案</option><option value="score">评审打分选优</option>
         </select>
         <input class="aos-input" id="agentos-budget" type="number" value="10" min="0" style="width:90px" title="预算上限" />
       </div>
@@ -73,6 +92,7 @@ function panelHtml(): string {
       <input class="aos-input" id="agentos-provider" placeholder="派发 providerId（如 doubao/chatgpt）" />
       <input class="aos-input" id="agentos-account" placeholder="派发账号 uuid（已登录账号）" />
       <label class="aos-check"><input id="agentos-usekb" type="checkbox" checked /> 派发时注入知识库引用</label>
+      <label class="aos-check"><input id="agentos-usemem" type="checkbox" checked /> 派发时注入长期记忆（账号池故障转移自动启用）</label>
       <div class="aos-row">
         <button class="aos-btn primary" id="agentos-dispatch" ${dispatching ? "disabled" : ""}>派发并自动回填</button>
         <button class="aos-btn" id="agentos-resume">额度重置后续跑（追加预算 10）</button>
@@ -92,6 +112,79 @@ function panelHtml(): string {
       <input class="aos-input" id="agentos-emb-model" placeholder="Embedding 模型名" />
       <input class="aos-input" id="agentos-emb-key" type="password" placeholder="Embedding API Key（本地可空）" />
       <div class="aos-row"><button class="aos-btn" id="agentos-emb-save">保存配置并重建索引</button></div>
+    </section>
+
+    <section class="aos-card"><h3>账号池（故障转移）</h3>
+      <div class="aos-sub">派发失败自动换池中下一个账号，失败账号指数冷却。单账号填写仍可兜底。</div>
+      <div class="aos-row"><input class="aos-input" id="agentos-pool-provider" style="flex:1;width:auto" placeholder="providerId" />
+      <input class="aos-input" id="agentos-pool-account" style="flex:1;width:auto" placeholder="账号 uuid" />
+      <input class="aos-input" id="agentos-pool-label" style="width:110px" placeholder="备注名" />
+      <button class="aos-btn" id="agentos-pool-add">加入池</button></div>
+      <div class="aos-grid">${pool.map((a) => `<div class="aos-item"><div class="aos-meta">
+        <strong>${esc(a.label || a.accountUuid.slice(0, 8))}</strong> ${esc(a.providerId)}
+        ${a.enabled ? "" : "（已禁用）"}${a.cooldownUntilMs > Date.now() ? "（冷却中）" : ""}
+        失败 ${a.failCount}${a.note ? ` · ${esc(a.note.slice(0, 60))}` : ""}
+        <button class="aos-btn" data-agentos-pool-toggle="${a.id}:${a.enabled ? 0 : 1}">${a.enabled ? "禁用" : "启用"}</button>
+        <button class="aos-btn" data-agentos-pool-del="${a.id}">删</button></div></div>`).join("")
+        || `<div class="aos-empty">池为空，派发将用上方单账号</div>`}</div>
+      <div class="aos-row">
+        <input class="aos-input" id="agentos-policy-timeout" type="number" value="360" style="width:110px" title="超时秒" />
+        <input class="aos-input" id="agentos-policy-conc" type="number" value="3" style="width:90px" title="并发上限" />
+        <button class="aos-btn" id="agentos-policy-save">保存派发策略（超时秒/并发）</button></div>
+    </section>
+    <section class="aos-card"><h3>指挥官拆解</h3>
+      <div class="aos-sub">用已登录账号把目标拆成任务图，生成后先人工确认计划再执行。</div>
+      <input class="aos-input" id="agentos-cmd-title" placeholder="目标标题" />
+      <input class="aos-input" id="agentos-cmd-input" placeholder="目标详情（可选）" />
+      <div class="aos-row"><button class="aos-btn primary" id="agentos-cmd-run">派发指挥官生成计划</button></div>
+    </section>
+    <section class="aos-card"><h3>长期记忆</h3>
+      <div class="aos-row"><input class="aos-input" id="agentos-mem-title" style="flex:1;width:auto" placeholder="记忆标题" />
+      <input class="aos-input" id="agentos-mem-content" style="flex:2;width:auto" placeholder="记忆内容" />
+      <button class="aos-btn" id="agentos-mem-add">添加</button>
+      <button class="aos-btn" id="agentos-mem-distill">从当前目标沉淀</button></div>
+      <div class="aos-grid">${memories.map((m) => `<div class="aos-item"><div class="aos-meta">
+        <strong>${esc(m.title)}</strong> ${esc(m.content.slice(0, 160))}
+        <button class="aos-btn" data-agentos-mem-del="${m.id}">删</button></div></div>`).join("")
+        || `<div class="aos-empty">暂无记忆</div>`}</div>
+    </section>
+    <section class="aos-card"><h3>运行报告 / 全局概览</h3>
+      ${overview ? `<div class="aos-meta">目标 ${overview.goals}（完成 ${overview.goalsDone}）·
+        节点成功率 ${Math.round((overview.nodeSuccessRate ?? 0) * 100)}% · 总成本 ${overview.totalCost}
+        · 记忆 ${overview.memories} · 知识库 ${overview.kbDocs} · 画布 ${overview.canvasProjects}
+        · 账号池 ${overview.poolAccounts}（冷却 ${overview.poolCooling}）· 触发失败 ${overview.triggerFailures}</div>` : ""}
+      <div class="aos-row"><button class="aos-btn" id="agentos-report">生成当前目标报告</button></div>
+      ${report ? `<pre class="aos-meta" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(report)}</pre>` : ""}
+    </section>
+    <section class="aos-card"><h3>沙箱工具</h3>
+      <div class="aos-sub">文件只允许在沙箱目录内，写文件需确认；调用全部记审计。</div>
+      <div class="aos-row"><input class="aos-input" id="agentos-tool-path" style="flex:1;width:auto" placeholder="沙箱内相对路径，如 notes/a.md" />
+      <button class="aos-btn" id="agentos-tool-list">列目录</button>
+      <button class="aos-btn" id="agentos-tool-read">读文件</button></div>
+      <div class="aos-row"><input class="aos-input" id="agentos-tool-content" style="flex:1;width:auto" placeholder="写入内容" />
+      <label class="aos-check"><input id="agentos-tool-approved" type="checkbox" /> 已确认写入</label>
+      <button class="aos-btn" id="agentos-tool-write">写文件</button></div>
+      <div class="aos-row"><input class="aos-input" id="agentos-tool-url" style="flex:1;width:auto" placeholder="HTTP GET URL" />
+      <button class="aos-btn" id="agentos-tool-http">抓取</button></div>
+      ${toolOut ? `<pre class="aos-meta" style="white-space:pre-wrap;max-height:240px;overflow:auto">${esc(toolOut.slice(0, 4000))}</pre>` : ""}
+    </section>
+    <section class="aos-card"><h3>定时任务 / 触发日志</h3>
+      <div class="aos-row">
+        <select class="aos-select" id="agentos-sch-preset" style="width:auto">
+          <option value="0 9 * * *">每天 9:00</option><option value="0 * * * *">每小时</option>
+          <option value="0 9 * * 1">每周一 9:00</option><option value="custom">自定义 cron</option>
+        </select>
+        <input class="aos-input" id="agentos-sch-cron" style="width:130px" placeholder="自定义 cron" />
+        <input class="aos-input" id="agentos-sch-input" style="flex:1;width:auto" placeholder="到期目标内容" />
+        <button class="aos-btn" id="agentos-sch-add">添加定时</button></div>
+      <div class="aos-grid">${schedules.map((sc) => `<div class="aos-item"><div class="aos-meta">
+        <strong>${esc(sc.name)}</strong> ${esc(sc.cron)} ${sc.enabled ? "" : "（停用）"}
+        下次 ${new Date(sc.nextRunMs).toLocaleString()}
+        <button class="aos-btn" data-agentos-sch-toggle="${sc.id}:${sc.enabled ? 0 : 1}">${sc.enabled ? "停用" : "启用"}</button>
+        <button class="aos-btn" data-agentos-sch-del="${sc.id}">删</button></div></div>`).join("")
+        || `<div class="aos-empty">暂无定时</div>`}</div>
+      ${triggerLogs.length ? `<h3>触发日志</h3><div class="aos-grid">${triggerLogs.map((l) =>
+        `<div class="aos-item"><div class="aos-meta">${l.ok ? "✓" : "✗ 失败"} ${esc(l.source)} ${esc(l.detail.slice(0, 120))} ${new Date(l.createdAtMs).toLocaleString()}</div></div>`).join("")}</div>` : ""}
     </section>
     <section class="aos-card"><h3>Webhook / 触发 / 加密备份</h3>
       <div class="aos-row"><input class="aos-input" id="agentos-wh-token" type="password" style="flex:1;width:auto" placeholder="Webhook token（127.0.0.1:18787）" />
@@ -114,9 +207,9 @@ export function renderAgentosTab(): string {
 type SnapMsg = { role: string; content: string; status: string; createdAtMs: number };
 type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[] };
 
-async function waitReply(providerId: string, uuid: string, sinceMs: number): Promise<string> {
+async function waitReply(providerId: string, uuid: string, sinceMs: number, timeoutSecs = 360): Promise<string> {
   // 轮询快照，等该账号出现新的 assistant 完成消息（流式自动回填）。
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < Math.ceil(timeoutSecs / 3); i++) {
     await new Promise((r) => setTimeout(r, 3000));
     const snap = await invoke<Snap>("get_manager_state").catch(() => null);
     const chat = snap?.cueDirectChats?.find(
@@ -126,7 +219,7 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number): Pro
       .pop();
     if (msg && !["streaming", "pending", "sending"].includes(msg.status)) return msg.content;
   }
-  throw new Error("等待账号回复超时（6 分钟），节点保持 running 可手动回填");
+  throw new Error(`等待账号回复超时（${timeoutSecs} 秒）`);
 }
 
 async function dispatchAll(): Promise<void> {
@@ -136,37 +229,88 @@ async function dispatchAll(): Promise<void> {
     const providerId = (document.getElementById("agentos-provider") as HTMLInputElement)?.value.trim();
     const accountUuid = (document.getElementById("agentos-account") as HTMLInputElement)?.value.trim();
     const useKb = (document.getElementById("agentos-usekb") as HTMLInputElement)?.checked ?? true;
-    // 未指派的节点统一指派到界面填写的已登录账号
-    for (const n of nodes) {
-      if (providerId && accountUuid && !n.accountUuid) {
-        await invoke("agentos_assign_node", { nodeId: n.id, providerId, accountUuid });
-      }
-    }
+    const useMem = (document.getElementById("agentos-usemem") as HTMLInputElement)?.checked ?? true;
+    const policy = await invoke<{ timeoutSecs: number; maxConcurrency: number; maxAttempts: number }>(
+      "agentos_dispatch_policy_get").catch(() => ({ timeoutSecs: 360, maxConcurrency: 3, maxAttempts: 0 }));
+    const goalTitle = goals.find((g) => g.id === selected)?.title ?? "";
+    const memCtx = useMem
+      ? await invoke<string>("agentos_memory_context", { query: goalTitle, topK: 5 }).catch(() => "")
+      : "";
     for (let round = 0; round < 20; round++) {
       const items = await invoke<DispatchItem[]>("agentos_dispatch_plan",
         { goalId: selected, useKb });
       if (items.length === 0) break;
-      await Promise.all(items.map(async (item) => {
-        const pid = item.providerId || providerId;
-        const uuid = item.accountUuid || accountUuid;
-        if (!pid || !uuid) throw new Error(`节点「${item.title}」未指派账号`);
-        const since = Date.now();
-        await invoke("send_direct_message",
-          { providerId: pid, uuid, content: item.prompt, attachments: undefined });
-        const reply = await waitReply(pid, uuid, since);
-        const passed = item.kind !== "verify" || /通过|pass/i.test(reply);
-        await invoke("agentos_complete_node",
-          { nodeId: item.nodeId, output: reply, cost: 0, passed });
-      }));
+      // 并发上限信号量
+      let active = 0;
+      const queue = [...items];
+      const errors: string[] = [];
+      const worker = async (): Promise<void> => {
+        while (queue.length) {
+          const item = queue.shift()!;
+          active++;
+          try {
+            await dispatchWithFailover(item, providerId, accountUuid, memCtx, policy);
+          } catch (e) {
+            errors.push(`「${item.title}」${String(e)}`);
+          } finally { active--; }
+        }
+      };
+      const n = Math.max(1, Math.min(policy.maxConcurrency, items.length));
+      await Promise.all(Array.from({ length: n }, () => worker()));
+      void active;
       await refresh();
+      if (errors.length) throw new Error(errors.join("；"));
     }
-    message = "派发完成（真实账号回填已执行；如回复未回填请看节点状态）";
+    message = "派发完成（账号池故障转移已启用）";
   } catch (e) {
     message = `派发中断：${String(e)}`;
   } finally {
     dispatching = false;
     await refresh();
   }
+}
+
+// 单节点派发：优先账号池（跳过冷却/已试），失败上报并换号；池空用界面单账号。
+async function dispatchWithFailover(
+  item: DispatchItem, fallbackProvider: string, fallbackUuid: string,
+  memCtx: string, policy: { timeoutSecs: number; maxAttempts: number },
+): Promise<void> {
+  const prompt = memCtx ? `${memCtx}\n${item.prompt}` : item.prompt;
+  const tried = new Set<string>();
+  const failures: string[] = [];
+  const maxAttempts = policy.maxAttempts > 0 ? policy.maxAttempts : 99;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const fresh = await invoke<PoolAcc[]>("agentos_pool_list").catch(() => pool);
+    const candidates = fresh
+      .filter((a) => a.enabled && a.cooldownUntilMs <= Date.now() && !tried.has(a.id))
+      .sort((a, b) => (a as unknown as { lastOkMs: number }).lastOkMs
+        - (b as unknown as { lastOkMs: number }).lastOkMs);
+    const acc = candidates[0];
+    const pid = acc?.providerId || item.providerId || fallbackProvider;
+    const uuid = acc?.accountUuid || item.accountUuid || fallbackUuid;
+    if (!pid || !uuid) throw new Error("未指派账号且账号池为空");
+    if (acc) tried.add(acc.id);
+    try {
+      const since = Date.now();
+      await invoke("send_direct_message",
+        { providerId: pid, uuid, content: prompt, attachments: undefined });
+      const reply = await waitReply(pid, uuid, since, policy.timeoutSecs);
+      if (acc) await invoke("agentos_pool_report", { id: acc.id, ok: true, note: "" }).catch(() => {});
+      const passed = item.kind !== "verify" || /通过|pass/i.test(reply);
+      await invoke("agentos_complete_node",
+        { nodeId: item.nodeId, output: reply, cost: 0, passed });
+      return;
+    } catch (e) {
+      failures.push(`${acc ? acc.label || acc.id.slice(0, 6) : pid}: ${String(e)}`);
+      if (acc) {
+        await invoke("agentos_pool_report",
+          { id: acc.id, ok: false, note: String(e) }).catch(() => {});
+        continue; // 换下一个账号
+      }
+      break;
+    }
+  }
+  throw new Error(`全部账号派发失败：${failures.join(" | ")}`);
 }
 
 document.addEventListener("click", (ev) => {
@@ -243,5 +387,108 @@ document.addEventListener("click", (ev) => {
     if (path && passphrase) void invoke("agentos_encrypt_backup", { path, passphrase })
       .then((out) => { message = `加密备份已生成：${out}`; return refresh(); })
       .catch((e) => { message = String(e); void refresh(); });
+  }
+});
+
+// ---------- 能力增强卡片事件 ----------
+document.addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  const val = (id: string) =>
+    (document.getElementById(id) as HTMLInputElement)?.value.trim() ?? "";
+  const fail = (e: unknown) => { message = String(e); void refresh(); };
+
+  if (t.id === "agentos-pool-add") {
+    void invoke("agentos_pool_add", {
+      providerId: val("agentos-pool-provider"),
+      accountUuid: val("agentos-pool-account"),
+      label: val("agentos-pool-label"),
+    }).then(() => { message = "已加入账号池"; return refresh(); }).catch(fail);
+  }
+  if (t.dataset.agentosPoolDel) {
+    void invoke("agentos_pool_remove", { id: t.dataset.agentosPoolDel }).then(refresh).catch(fail);
+  }
+  if (t.dataset.agentosPoolToggle) {
+    const [id, en] = t.dataset.agentosPoolToggle.split(":");
+    void invoke("agentos_pool_toggle", { id, enabled: en === "1" }).then(refresh).catch(fail);
+  }
+  if (t.id === "agentos-policy-save") {
+    void invoke("agentos_dispatch_policy_set", { policy: {
+      timeoutSecs: Number(val("agentos-policy-timeout")) || 360,
+      maxConcurrency: Number(val("agentos-policy-conc")) || 3,
+      maxAttempts: 0,
+    } }).then(() => { message = "派发策略已保存"; return refresh(); }).catch(fail);
+  }
+  if (t.id === "agentos-cmd-run") {
+    const title = val("agentos-cmd-title");
+    const input = val("agentos-cmd-input") || title;
+    const providerId = val("agentos-provider");
+    const accountUuid = val("agentos-account");
+    if (!title) { message = "先填目标标题"; void refresh(); return; }
+    void (async () => {
+      const prompt = await invoke<string>("agentos_plan_prompt", { title, input });
+      const acc = pool.find((a) => a.enabled && a.cooldownUntilMs <= Date.now());
+      const pid = acc?.providerId || providerId;
+      const uuid = acc?.accountUuid || accountUuid;
+      if (!pid || !uuid) throw new Error("指挥官需要账号：先加账号池或填上方单账号");
+      const since = Date.now();
+      await invoke("send_direct_message",
+        { providerId: pid, uuid, content: prompt, attachments: undefined });
+      const reply = await waitReply(pid, uuid, since);
+      const g = await invoke<Goal>("agentos_create_goal_from_plan",
+        { title, input, planText: reply, budgetLimit: 10 });
+      selected = g.id;
+      message = "指挥官计划已生成，先在任务节点里批准「确认指挥官计划」再派发";
+      await refresh();
+    })().catch(fail);
+  }
+  if (t.id === "agentos-mem-add") {
+    void invoke("agentos_memory_add", {
+      scope: "global", title: val("agentos-mem-title"), content: val("agentos-mem-content"),
+    }).then(() => { message = "记忆已添加"; return refresh(); }).catch(fail);
+  }
+  if (t.id === "agentos-mem-distill" && selected) {
+    void invoke("agentos_memory_distill", { goalId: selected })
+      .then(() => { message = "已沉淀为长期记忆"; return refresh(); }).catch(fail);
+  }
+  if (t.dataset.agentosMemDel) {
+    void invoke("agentos_memory_delete", { id: t.dataset.agentosMemDel }).then(refresh).catch(fail);
+  }
+  if (t.id === "agentos-report" && selected) {
+    void invoke<string>("agentos_goal_report", { goalId: selected })
+      .then((r) => { report = r; return refresh(); }).catch(fail);
+  }
+  if (t.id === "agentos-tool-list") {
+    void invoke<string[]>("agentos_tool_file_list", { rel: val("agentos-tool-path") })
+      .then((names) => { toolOut = names.join("\n") || "（空目录）"; return refresh(); }).catch(fail);
+  }
+  if (t.id === "agentos-tool-read") {
+    void invoke<string>("agentos_tool_file_read", { rel: val("agentos-tool-path") })
+      .then((text) => { toolOut = text; return refresh(); }).catch(fail);
+  }
+  if (t.id === "agentos-tool-write") {
+    const approved = (document.getElementById("agentos-tool-approved") as HTMLInputElement)?.checked ?? false;
+    void invoke<string>("agentos_tool_file_write", {
+      rel: val("agentos-tool-path"), content: val("agentos-tool-content"), approved,
+    }).then((p) => { toolOut = `已写入 ${p}`; return refresh(); }).catch(fail);
+  }
+  if (t.id === "agentos-tool-http") {
+    void invoke<string>("agentos_tool_http_get", { url: val("agentos-tool-url") })
+      .then((text) => { toolOut = text; return refresh(); }).catch(fail);
+  }
+  if (t.id === "agentos-sch-add") {
+    const preset = (document.getElementById("agentos-sch-preset") as HTMLSelectElement)?.value;
+    const cron = preset === "custom" ? val("agentos-sch-cron") : preset;
+    const input = val("agentos-sch-input");
+    void invoke("agentos_schedule_add", {
+      name: input.slice(0, 30) || "定时目标", cron, template: "peer",
+      input, missedPolicy: "skip",
+    }).then(() => { message = "定时已添加"; return refresh(); }).catch(fail);
+  }
+  if (t.dataset.agentosSchDel) {
+    void invoke("agentos_schedule_delete", { id: t.dataset.agentosSchDel }).then(refresh).catch(fail);
+  }
+  if (t.dataset.agentosSchToggle) {
+    const [id, en] = t.dataset.agentosSchToggle.split(":");
+    void invoke("agentos_schedule_toggle", { id, enabled: en === "1" }).then(refresh).catch(fail);
   }
 });

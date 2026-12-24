@@ -32,6 +32,16 @@ let selectedNode = "";
 let connectFrom = "";
 let view = { x: 40, y: 40, scale: 0.8 };
 let running = false;
+type CSnap = { id: string; label: string; createdAtMs: number };
+let snapshots: CSnap[] = [];
+function nodeGroup(n: CNode): string {
+  try { return JSON.parse(n.config || "{}").group ?? ""; } catch { return ""; }
+}
+const GROUP_COLORS = ["#f59e0b", "#10b981", "#3b82f6", "#ec4899", "#8b5cf6", "#06b6d4"];
+function groupColor(g: string): string {
+  let h = 0; for (const c of g) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return GROUP_COLORS[h % GROUP_COLORS.length];
+}
 
 function esc(s: string): string {
   return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
@@ -44,6 +54,8 @@ async function refresh(): Promise<void> {
       graph = await invoke<CGraph>("agentos_canvas_get", { projectId: graph.project.id });
       runs = await invoke<CRun[]>("agentos_canvas_runs", { projectId: graph.project.id }).catch(() => []);
       materials = await invoke<CMaterial[]>("agentos_canvas_materials", { projectId: "" }).catch(() => []);
+      snapshots = await invoke<CSnap[]>("agentos_canvas_snapshot_list",
+        { projectId: graph.project.id }).catch(() => []);
     }
   } catch (e) { message = `创作工作台后端不可用：${String(e)}`; }
   paint();
@@ -57,7 +69,7 @@ function nodeHtml(n: CNode): string {
     : "";
   return `<div class="canvas-node" data-canvas-node="${n.id}"
     style="position:absolute;left:${n.x}px;top:${n.y}px;width:220px;background:#1b2432;color:#e5e7eb;
-    border:2px solid ${selectedNode === n.id ? "#2dd4bf" : KIND_COLOR[n.kind] ?? "#555"};
+    border:2px solid ${selectedNode === n.id ? "#2dd4bf" : nodeGroup(n) ? groupColor(nodeGroup(n)) : KIND_COLOR[n.kind] ?? "#555"};
     border-radius:10px;padding:8px;cursor:grab;user-select:none">
     <div style="display:flex;justify-content:space-between">
       <strong style="font-size:13px">${esc(n.title)}</strong>
@@ -119,6 +131,13 @@ function panelHtml(): string {
       <button class="aos-btn" id="canvas-togoal">转为目标任务图</button>
       <select class="aos-select" style="width:auto" id="canvas-goal-pick"><option value="">目标图→画布…</option></select>
       <button class="aos-btn" id="canvas-fromgoal">载入</button>
+      <button class="aos-btn" id="canvas-snap-save">存版本快照</button>
+    </div>
+    ${snapshots.length ? `<div class="aos-grid">${snapshots.map((sn) =>
+      `<div class="aos-item"><div class="aos-meta">${esc(sn.label)} · ${new Date(sn.createdAtMs).toLocaleString()}
+       <button class="aos-btn" data-canvas-snap-restore="${sn.id}">恢复</button>
+       <button class="aos-btn" data-canvas-snap-del="${sn.id}">删</button></div></div>`).join("")}</div>` : ""}
+    <div class="aos-row">
     </div>
     <div id="canvas-stage" style="position:relative;height:520px;overflow:hidden;background:#0d1522;
       background-image:radial-gradient(#24344d 1px,transparent 1px);background-size:24px 24px;border-radius:10px;cursor:move">
@@ -135,6 +154,8 @@ function panelHtml(): string {
       <label style="font-size:12px">候选数（出图/视频并发候选）
         <input id="canvas-node-cands" type="number" min="1" max="8" style="width:60px"
           value="${(() => { try { return JSON.parse(sel.config || "{}").candidateCount ?? 1; } catch { return 1; } })()}" /></label>
+      <label style="font-size:12px">分组名（同组同色边框）
+        <input id="canvas-node-group" value="${esc(nodeGroup(sel))}" placeholder="如：镜头组" /></label>
       <button id="canvas-node-save">保存节点</button></div>` : ""}
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
       <div><strong>任务中心</strong>${runs.map((r) =>
@@ -403,7 +424,8 @@ document.addEventListener("click", (ev) => {
       node.title = (document.getElementById("canvas-node-title") as HTMLInputElement)?.value ?? node.title;
       node.prompt = (document.getElementById("canvas-node-prompt") as HTMLTextAreaElement)?.value ?? node.prompt;
       const cands = Number((document.getElementById("canvas-node-cands") as HTMLInputElement)?.value ?? 1);
-      node.config = JSON.stringify({ candidateCount: cands });
+      const group = (document.getElementById("canvas-node-group") as HTMLInputElement)?.value.trim() ?? "";
+      node.config = JSON.stringify({ candidateCount: cands, group });
       void invoke("agentos_canvas_upsert_node", { node }).then(refresh).catch(fail);
     }
   }
@@ -416,5 +438,27 @@ document.addEventListener("click", (ev) => {
     const goalId = (document.getElementById("canvas-goal-pick") as HTMLSelectElement)?.value;
     if (goalId) void invoke<CGraph>("agentos_canvas_from_goal", { goalId })
       .then((g) => { graph = g; return refresh(); }).catch(fail);
+  }
+});
+
+// ---- 版本快照事件 ----
+document.addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  if (t.id === "canvas-snap-save" && graph) {
+    void invoke("agentos_canvas_snapshot_save",
+      { projectId: graph.project.id, label: `快照 ${new Date().toLocaleString()}` })
+      .then(() => { message = "版本快照已保存"; return refresh(); })
+      .catch((e) => { message = String(e); paint(); });
+  }
+  if (t.dataset.canvasSnapRestore) {
+    void invoke("agentos_canvas_snapshot_restore",
+      { snapshotId: t.dataset.canvasSnapRestore })
+      .then(() => { message = "已恢复快照（恢复前已自动备份）"; return refresh(); })
+      .catch((e) => { message = String(e); paint(); });
+  }
+  if (t.dataset.canvasSnapDel) {
+    void invoke("agentos_canvas_snapshot_delete",
+      { snapshotId: t.dataset.canvasSnapDel }).then(refresh)
+      .catch((e) => { message = String(e); paint(); });
   }
 });
