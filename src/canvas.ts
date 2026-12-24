@@ -90,35 +90,35 @@ function edgesSvg(): string {
 
 function panelHtml(): string {
   const projRows = projects.map((p) =>
-    `<div><button data-canvas-open="${p.id}">${esc(p.title)}</button>
-     <span style="font-size:11px;opacity:.7">${esc(p.template)} · 预算 ${p.budgetSpent}/${p.budgetLimit}</span>
-     <button data-canvas-delproj="${p.id}">删</button></div>`).join("");
+    `<div class="aos-item"><div class="aos-row"><button class="aos-title" data-canvas-open="${p.id}">${esc(p.title)}</button>
+     <span class="aos-meta">${esc(p.template)} · 预算 ${p.budgetSpent}/${p.budgetLimit}</span>
+     <button class="aos-btn" data-canvas-delproj="${p.id}">删</button></div></div>`).join("");
   const sel = graph?.nodes.find((n) => n.id === selectedNode);
-  return `<div style="padding:12px;display:grid;gap:8px">
-    <strong>创作工作台</strong>
-    ${message ? `<div style="color:#fbbf24">${esc(message)}</div>` : ""}
-    <div style="display:flex;gap:6px;flex-wrap:wrap">
-      <input id="canvas-title" placeholder="项目名，如：产品短片" />
-      <select id="canvas-template">
+  return `<div class="aos-wrap">
+    <section class="aos-card"><h3>创作工作台</h3>
+    ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
+    <div class="aos-row">
+      <input class="aos-input" style="flex:1;width:auto" id="canvas-title" placeholder="项目名，如：产品短片" />
+      <select class="aos-select" style="width:auto" id="canvas-template">
         <option value="short_film">短片模板</option>
         <option value="vertical_30s">30s 竖屏多镜头模板</option>
         <option value="blank">空白画布</option>
       </select>
-      <input id="canvas-budget" type="number" value="10" min="0" style="width:70px" title="预算上限" />
-      <button id="canvas-create">新建项目</button>
-      <button id="canvas-refresh">刷新</button>
+      <input class="aos-input" id="canvas-budget" type="number" value="10" min="0" style="width:80px" title="预算上限" />
+      <button class="aos-btn primary" id="canvas-create">新建项目</button>
+      <button class="aos-btn" id="canvas-refresh">刷新</button>
     </div>
-    <div>${projRows || "暂无项目（最近项目会出现在这里）"}</div>
+    <div class="aos-grid">${projRows || `<div class="aos-empty">暂无项目（最近项目会出现在这里）</div>`}</div></section>
     ${graph ? `
-    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+    <section class="aos-card"><div class="aos-row">
       <strong>${esc(graph.project.title)}</strong>
-      ${Object.keys(KIND_LABEL).map((k) => `<button data-canvas-add="${k}">+${KIND_LABEL[k]}</button>`).join("")}
-      <input id="canvas-provider" placeholder="providerId" style="width:110px" />
-      <input id="canvas-account" placeholder="已登录账号 uuid" style="width:170px" />
-      <button id="canvas-run" ${running ? "disabled" : ""}>▶ 运行画布</button>
-      <button id="canvas-togoal">转为目标任务图</button>
-      <select id="canvas-goal-pick"><option value="">目标图→画布…</option></select>
-      <button id="canvas-fromgoal">载入</button>
+      ${Object.keys(KIND_LABEL).map((k) => `<button class="aos-btn" data-canvas-add="${k}">+${KIND_LABEL[k]}</button>`).join("")}
+      <input class="aos-input" id="canvas-provider" placeholder="providerId" style="width:130px" />
+      <input class="aos-input" id="canvas-account" placeholder="已登录账号 uuid" style="width:190px" />
+      <button class="aos-btn primary" id="canvas-run" ${running ? "disabled" : ""}>▶ 运行画布</button>
+      <button class="aos-btn" id="canvas-togoal">转为目标任务图</button>
+      <select class="aos-select" style="width:auto" id="canvas-goal-pick"><option value="">目标图→画布…</option></select>
+      <button class="aos-btn" id="canvas-fromgoal">载入</button>
     </div>
     <div id="canvas-stage" style="position:relative;height:520px;overflow:hidden;background:#0d1522;
       background-image:radial-gradient(#24344d 1px,transparent 1px);background-size:24px 24px;border-radius:10px;cursor:move">

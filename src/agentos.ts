@@ -36,62 +36,73 @@ function esc(s: string): string {
 
 function panelHtml(): string {
   const goalRows = goals.map((g) =>
-    `<div><button data-agentos-goal="${g.id}">${esc(g.title)}</button>
-     <span>${esc(g.template)} · ${esc(g.status)} · 预算 ${g.budgetSpent}/${g.budgetLimit}</span></div>`).join("");
+    `<div class="aos-item ${g.id === selected ? "active" : ""}">
+       <button class="aos-title" data-agentos-goal="${g.id}">${esc(g.title)}</button>
+       <div class="aos-meta"><span class="aos-badge">${esc(g.template)}</span>
+       ${esc(g.status)} · 预算 ${g.budgetSpent}/${g.budgetLimit}</div></div>`).join("");
   const nodeRows = nodes.map((n) =>
-    `<div>${esc(n.title)}（${esc(n.kind)}）— ${esc(n.status)}
+    `<div class="aos-item"><div class="aos-meta"><strong>${esc(n.title)}</strong>
+     （${esc(n.kind)}）— ${esc(n.status)}
      ${n.status === "awaiting_approval"
-       ? `<button data-agentos-approve="${n.id}">批准</button>` : ""}</div>`).join("");
+       ? `<button class="aos-btn primary" data-agentos-approve="${n.id}">批准</button>` : ""}
+     </div>${n.output ? `<div class="aos-meta">${esc(n.output.slice(0, 300))}</div>` : ""}</div>`).join("");
   return `
-    <div style="padding:12px;display:grid;gap:10px">
-      <strong>AgentOS 目标</strong>
-      ${message ? `<div>${esc(message)}</div>` : ""}
-      <div style="display:grid;gap:6px">
-        <input id="agentos-title" placeholder="目标，如：分析新能源行业机会" />
-        <select id="agentos-template">
+  <div class="aos-wrap">
+    ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
+    <section class="aos-card"><h3>新建目标</h3>
+      <div class="aos-sub">选模板展开任务图，再派发到已登录账号自动回填。</div>
+      <input class="aos-input" id="agentos-title" placeholder="目标，如：分析新能源行业机会" />
+      <div class="aos-row">
+        <select class="aos-select" id="agentos-template" style="flex:1;width:auto">
           <option value="peer">PEER 分析</option><option value="doe">DOE</option>
           <option value="sop">角色 SOP</option><option value="ppt">PPT 流水线</option>
         </select>
-        <input id="agentos-budget" type="number" value="10" min="0" />
-        <button id="agentos-create">创建目标（展开任务图）</button>
-        <button id="agentos-advance">推进调度</button>
-        <input id="agentos-provider" placeholder="派发 providerId（如 doubao/chatgpt）" />
-        <input id="agentos-account" placeholder="派发账号 uuid（已登录账号）" />
-        <label><input id="agentos-usekb" type="checkbox" checked /> 派发时注入知识库引用</label>
-        <button id="agentos-dispatch" ${dispatching ? "disabled" : ""}>派发到已登录账号并自动回填</button>
-        <button id="agentos-resume">额度重置后续跑（追加预算 10）</button>
-        <button id="agentos-refresh">刷新</button>
+        <input class="aos-input" id="agentos-budget" type="number" value="10" min="0" style="width:90px" title="预算上限" />
       </div>
-      <div>${goalRows || "暂无目标"}</div>
-      <div>${nodeRows}</div>
-      <hr/>
-      <strong>知识库</strong>
-      <div style="display:grid;gap:6px">
-        <input id="agentos-kb-file" placeholder="导入文件路径（pdf/docx/xlsx/md/txt）" />
-        <button id="agentos-kb-import-file">导入文件</button>
-        <input id="agentos-kb-url" placeholder="导入网页 URL" />
-        <button id="agentos-kb-import-url">导入网页</button>
-        <input id="agentos-kb-query" placeholder="检索问题" />
-        <button id="agentos-kb-search">检索（向量优先，词频回退）</button>
-        <input id="agentos-emb-base" placeholder="Embedding Base URL（API 或本地 Ollama）" />
-        <input id="agentos-emb-model" placeholder="Embedding 模型名" />
-        <input id="agentos-emb-key" type="password" placeholder="Embedding API Key（本地可空）" />
-        <button id="agentos-emb-save">保存 Embedding 配置并重建索引</button>
+      <div class="aos-row">
+        <button class="aos-btn primary" id="agentos-create">创建目标（展开任务图）</button>
+        <button class="aos-btn" id="agentos-advance">推进调度</button>
+        <button class="aos-btn" id="agentos-refresh">刷新</button>
       </div>
-      <div>${kbDocs.map((d) => `<div>《${esc(d.name)}》${d.chunks} 块</div>`).join("") || "暂无文档"}</div>
-      <div>${kbHits.map((h, i) => `<div>[${i + 1}] 《${esc(h.docName)}》${esc(h.text.slice(0, 200))}…（${h.score.toFixed(3)}）</div>`).join("")}</div>
-      <hr/>
-      <strong>Webhook / 触发 / 加密备份</strong>
-      <div style="display:grid;gap:6px">
-        <input id="agentos-wh-token" type="password" placeholder="Webhook token（127.0.0.1:18787）" />
-        <button id="agentos-wh-start">保存并启动 Webhook</button>
-        <input id="agentos-trigger-kw" placeholder="微信触发关键词（如 #目标）" />
-        <button id="agentos-trigger-save">保存触发关键词</button>
-        <input id="agentos-enc-path" placeholder="要加密备份的文件路径（可选，默认关）" />
-        <input id="agentos-enc-pass" type="password" placeholder="加密口令（至少 8 位）" />
-        <button id="agentos-enc-run">生成加密备份（不改原文件）</button>
+    </section>
+    <section class="aos-card"><h3>目标列表</h3>
+      <div class="aos-grid">${goalRows || `<div class="aos-empty">暂无目标</div>`}</div>
+      ${nodeRows ? `<h3>任务节点</h3><div class="aos-grid">${nodeRows}</div>` : ""}
+    </section>
+    <section class="aos-card"><h3>派发到已登录账号</h3>
+      <input class="aos-input" id="agentos-provider" placeholder="派发 providerId（如 doubao/chatgpt）" />
+      <input class="aos-input" id="agentos-account" placeholder="派发账号 uuid（已登录账号）" />
+      <label class="aos-check"><input id="agentos-usekb" type="checkbox" checked /> 派发时注入知识库引用</label>
+      <div class="aos-row">
+        <button class="aos-btn primary" id="agentos-dispatch" ${dispatching ? "disabled" : ""}>派发并自动回填</button>
+        <button class="aos-btn" id="agentos-resume">额度重置后续跑（追加预算 10）</button>
       </div>
-    </div>`;
+    </section>
+    <section class="aos-card"><h3>知识库</h3>
+      <div class="aos-row"><input class="aos-input" id="agentos-kb-file" style="flex:1;width:auto" placeholder="导入文件路径（pdf/docx/xlsx/md/txt）" />
+      <button class="aos-btn" id="agentos-kb-import-file">导入文件</button></div>
+      <div class="aos-row"><input class="aos-input" id="agentos-kb-url" style="flex:1;width:auto" placeholder="导入网页 URL" />
+      <button class="aos-btn" id="agentos-kb-import-url">导入网页</button></div>
+      <div class="aos-row"><input class="aos-input" id="agentos-kb-query" style="flex:1;width:auto" placeholder="检索问题" />
+      <button class="aos-btn" id="agentos-kb-search">检索</button></div>
+      <div class="aos-grid">${kbDocs.map((d) => `<div class="aos-item"><div class="aos-meta">《${esc(d.name)}》${d.chunks} 块</div></div>`).join("") || `<div class="aos-empty">暂无文档</div>`}</div>
+      ${kbHits.length ? `<div class="aos-grid">${kbHits.map((h, i) => `<div class="aos-item"><div class="aos-meta">[${i + 1}] 《${esc(h.docName)}》${esc(h.text.slice(0, 200))}…（${h.score.toFixed(3)}）</div></div>`).join("")}</div>` : ""}
+      <h3>Embedding</h3>
+      <input class="aos-input" id="agentos-emb-base" placeholder="Embedding Base URL（API 或本地 Ollama）" />
+      <input class="aos-input" id="agentos-emb-model" placeholder="Embedding 模型名" />
+      <input class="aos-input" id="agentos-emb-key" type="password" placeholder="Embedding API Key（本地可空）" />
+      <div class="aos-row"><button class="aos-btn" id="agentos-emb-save">保存配置并重建索引</button></div>
+    </section>
+    <section class="aos-card"><h3>Webhook / 触发 / 加密备份</h3>
+      <div class="aos-row"><input class="aos-input" id="agentos-wh-token" type="password" style="flex:1;width:auto" placeholder="Webhook token（127.0.0.1:18787）" />
+      <button class="aos-btn" id="agentos-wh-start">保存并启动</button></div>
+      <div class="aos-row"><input class="aos-input" id="agentos-trigger-kw" style="flex:1;width:auto" placeholder="微信触发关键词（如 #目标）" />
+      <button class="aos-btn" id="agentos-trigger-save">保存关键词</button></div>
+      <input class="aos-input" id="agentos-enc-path" placeholder="要加密备份的文件路径（可选，默认关）" />
+      <div class="aos-row"><input class="aos-input" id="agentos-enc-pass" type="password" style="flex:1;width:auto" placeholder="加密口令（至少 8 位）" />
+      <button class="aos-btn" id="agentos-enc-run">生成加密备份</button></div>
+    </section>
+  </div>`;
 }
 
 export function renderAgentosTab(): string {

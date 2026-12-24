@@ -17826,3 +17826,26 @@ html[data-theme="dark"] .update-force-banner {
 html[data-theme="dark"] .update-grace-banner {
   color: #fcd34d;
 }
+
+/* AgentOS 目标/创作工作台 */
+.aos-wrap{padding:14px;display:grid;gap:12px;overflow-y:auto;height:100%;box-sizing:border-box;background:var(--stage-bg)}
+.aos-card{background:var(--card-bg);border:1px solid var(--border);border-radius:14px;padding:14px;display:grid;gap:10px;box-shadow:0 1px 3px rgba(15,23,42,.05)}
+.aos-card h3{margin:0;font-size:14px;color:var(--text-main)}
+.aos-card .aos-sub{font-size:12px;color:var(--text-sub)}
+.aos-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.aos-grid{display:grid;gap:8px}
+.aos-input,.aos-select{width:100%;box-sizing:border-box;padding:8px 11px;border:1px solid var(--border-strong);border-radius:10px;background:var(--surface);color:var(--text-main);font-size:13px;outline:none}
+.aos-input:focus,.aos-select:focus{border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-soft)}
+.aos-btn{padding:8px 14px;border:1px solid var(--border-strong);border-radius:10px;background:var(--surface);color:var(--text-main);font-size:13px;cursor:pointer}
+.aos-btn:hover{background:var(--card-hover)}
+.aos-btn.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+.aos-btn.primary:hover{background:var(--primary-hover)}
+.aos-btn:disabled{opacity:.55;cursor:default}
+.aos-item{padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:var(--surface);display:grid;gap:4px}
+.aos-item.active{border-color:var(--card-active-border);background:var(--card-active)}
+.aos-item .aos-title{font-size:13px;font-weight:600;color:var(--text-main);cursor:pointer;background:none;border:none;padding:0;text-align:left}
+.aos-meta{font-size:12px;color:var(--text-sub)}
+.aos-badge{display:inline-block;padding:1px 8px;border-radius:999px;background:var(--primary-soft);color:var(--primary);font-size:11px}
+.aos-msg{padding:10px 12px;border-radius:12px;background:var(--warn-bg);border:1px solid var(--warn-border);color:var(--warn-text);font-size:13px}
+.aos-empty{font-size:13px;color:var(--text-muted);padding:6px 2px}
+.aos-check{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--text-main)}
