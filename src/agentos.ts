@@ -1398,6 +1398,21 @@ let boardOut = "";
 let deskOut = "";
 let ompOut = "";
 let deskTheatreId = "";
+// 阶段 3：模式模板 / 团队预设 / 技能中央库
+type PatternStage = { key: string; title: string; kind: string; role: string;
+  inputType: string; outputType: string; gate: string; prompt: string;
+  dependsOn: string[] };
+type PatternTpl = { key: string; name: string; description: string;
+  stages: PatternStage[]; version: number; builtin: boolean };
+type TeamPreset = { key: string; name: string; description: string;
+  roles: { role: string; poolCapability: string; skills: string[];
+    duty: string }[]; version: number; builtin: boolean };
+let patternTpls: PatternTpl[] = [];
+let teamPresets: TeamPreset[] = [];
+let skillLib: { skills: Record<string, unknown>[];
+  collections: Record<string, unknown>[];
+  assignments: Record<string, unknown>[] } | null = null;
+let patternOut = "";
 
 async function refresh(): Promise<void> {
   try {
@@ -1430,6 +1445,9 @@ async function refresh(): Promise<void> {
     a2aPublish = await invoke<typeof a2aPublish>("agentos_a2a_card_get").catch(() => null);
     evalDatasets = await invoke<EvalDataset[]>("agentos_eval_dataset_list").catch(() => []);
     skills = await invoke<SkillMeta[]>("agentos_skill_list").catch(() => []);
+    patternTpls = await invoke<PatternTpl[]>("agentos_pattern_list").catch(() => []);
+    teamPresets = await invoke<TeamPreset[]>("agentos_team_preset_list").catch(() => []);
+    skillLib = await invoke<typeof skillLib>("agentos_skill_library").catch(() => null);
     timeoutPolicy = selected ? await invoke<TimeoutPolicy>(
       "agentos_timeout_policy_get", { goalId: selected }).catch(() => null) : null;
     feedbacks = selected ? await invoke<Feedback[]>("agentos_feedback_list",
@@ -2226,6 +2244,67 @@ function panelHtml(): string {
       <input class="aos-input" id="agentos-skill-rollback-version" type="number" style="width:90px" placeholder="版本号" />
       <button class="aos-btn" id="agentos-skill-rollback">回滚到该版本</button></div>
       ${skillOut ? `<pre class="aos-meta" style="white-space:pre-wrap;max-height:280px;overflow:auto">${esc(skillOut.slice(0, 6000))}</pre>` : ""}
+    </section>
+
+    <section class="aos-card" data-aos-anchor="patterns"><h3>模式/SOP 模板库（阶段 3）</h3>
+      <div class="aos-sub">模板是可复用对象：阶段/角色槽位/输入输出/确认门。
+      一键建目标展开为任务图；编辑留版本，预置模板可复制后改删副本。</div>
+      <div class="aos-row"><input class="aos-input" id="agentos-pattern-title" style="flex:1;width:auto"
+        placeholder="新目标标题（用下方模板一键建目标）" />
+      <input class="aos-input" id="agentos-pattern-budget" type="number" style="width:110px"
+        placeholder="预算上限" value="10" /></div>
+      <div class="aos-grid">${patternTpls.map((t) => `<div class="aos-item"><div class="aos-meta">
+        <strong>${esc(t.name)}</strong> <span class="aos-badge">${esc(t.key)}</span>
+        v${t.version}${t.builtin ? " · 预置" : ""}<br/>${esc(t.description)}<br/>
+        ${t.stages.map((st) => `${esc(st.title)}(${esc(st.role)}${st.gate !== "none" ? "/" + esc(st.gate) : ""})`).join(" → ")}
+        <br/><button class="aos-btn primary" data-agentos-pattern-goal="${esc(t.key)}">一键建目标</button>
+        <button class="aos-btn" data-agentos-pattern-copy="${esc(t.key)}">复制</button>
+        <button class="aos-btn" data-agentos-pattern-edit="${esc(t.key)}">编辑 JSON</button>
+        ${t.builtin ? "" : `<button class="aos-btn" data-agentos-pattern-del="${esc(t.key)}">删</button>`}
+        </div></div>`).join("")
+        || `<div class="aos-empty">模板加载中…</div>`}</div>
+      <div class="aos-row"><textarea class="aos-input" id="agentos-pattern-json" rows="4" style="flex:1"
+        placeholder='编辑/新建模板 JSON：{"key":"my_flow","name":"我的流程","description":"","stages":[{"key":"a","title":"步骤A","kind":"task","role":"执行","inputType":"目标","outputType":"产物","gate":"none","prompt":"…","dependsOn":[]}]}'></textarea>
+      <button class="aos-btn" id="agentos-pattern-save">保存模板</button></div>
+    </section>
+    <section class="aos-card"><h3>团队预设（阶段 3）</h3>
+      <div class="aos-sub">角色组合一键套用到当前项目（先在项目工作空间选中项目）；
+      角色只给能力池路由建议，不自动绑账号、不自动切号。</div>
+      <div class="aos-grid">${teamPresets.map((t) => `<div class="aos-item"><div class="aos-meta">
+        <strong>${esc(t.name)}</strong> <span class="aos-badge">${esc(t.key)}</span> v${t.version}<br/>
+        ${esc(t.description)}<br/>
+        ${t.roles.map((r) => `${esc(r.role)}(${esc(r.poolCapability)}池)`).join(" · ")}
+        <br/><button class="aos-btn primary" data-agentos-team-apply="${esc(t.key)}"
+          ${boardCurrent ? "" : "disabled"}>套用到当前项目</button>
+        </div></div>`).join("")
+        || `<div class="aos-empty">预设加载中…</div>`}</div>
+    </section>
+    <section class="aos-card"><h3>技能中央库（阶段 3）</h3>
+      <div class="aos-sub">目录含版本与 SHA-256 哈希；最小加载先出计划预览、
+      确认后才取正文；分发到账号/角色/项目默认不自动，未确认不落库。</div>
+      <div class="aos-meta">技能 ${(skillLib?.skills ?? []).length} 个 ·
+        Collection ${(skillLib?.collections ?? []).length} 个 ·
+        已分发 ${(skillLib?.assignments ?? []).length} 条</div>
+      <div class="aos-grid">${(skillLib?.skills ?? []).map((sk) => `<div class="aos-item"><div class="aos-meta">
+        <strong>${esc(String(sk.name))}</strong> v${String(sk.version)}
+        · ${String(sk.bodyChars)} 字 · sha256 ${esc(String(sk.sha256).slice(0, 12))}…<br/>
+        ${esc(String(sk.description ?? ""))}</div></div>`).join("")
+        || `<div class="aos-empty">暂无技能（上方 Skills 库导入后出现）</div>`}</div>
+      <div class="aos-row"><input class="aos-input" id="agentos-lib-query" style="flex:1;width:auto"
+        placeholder="任务描述（最小加载计划预览）" />
+      <button class="aos-btn" id="agentos-lib-plan">加载计划预览</button>
+      <button class="aos-btn" id="agentos-lib-confirm">确认加载计划内技能</button></div>
+      <div class="aos-row"><input class="aos-input" id="agentos-lib-coll-name" style="width:160px" placeholder="Collection 名" />
+      <input class="aos-input" id="agentos-lib-coll-skills" style="flex:1;width:auto" placeholder="技能名，逗号分隔" />
+      <button class="aos-btn" id="agentos-lib-coll-save">保存 Collection</button></div>
+      <div class="aos-row"><input class="aos-input" id="agentos-lib-assign-skill" style="width:160px" placeholder="分发技能名" />
+      <select class="aos-select" id="agentos-lib-assign-kind" style="width:110px">
+        <option value="role">角色</option><option value="account">账号</option>
+        <option value="project">项目</option></select>
+      <input class="aos-input" id="agentos-lib-assign-target" style="flex:1;width:auto" placeholder="目标（角色名/账号/项目 id）" />
+      <button class="aos-btn" id="agentos-lib-assign-preview">分发预览</button>
+      <button class="aos-btn primary" id="agentos-lib-assign-confirm">确认分发</button></div>
+      ${patternOut ? `<pre class="aos-meta" style="white-space:pre-wrap;max-height:280px;overflow:auto">${esc(patternOut.slice(0, 6000))}</pre>` : ""}
     </section>
     <section class="aos-card"><h3>节点超时双策略 + 补偿</h3>
       <div class="aos-sub">当前目标的节点超时：run=总时长硬上限，idle=回复内容
@@ -16116,3 +16195,96 @@ document.addEventListener("click", (ev) => {
 });
 
 
+
+// 阶段 3 handlers（模式模板 / 团队预设 / 技能中央库）
+let libPlanNames: string[] = [];
+document.addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  const val = (id: string) =>
+    (document.getElementById(id) as HTMLInputElement)?.value.trim() ?? "";
+  const fail = (e: unknown) => { message = String(e); void refresh(); };
+  const show = (p: Promise<unknown>, ok: string) => {
+    void p.then((r) => {
+      patternOut = typeof r === "string" ? r : JSON.stringify(r, null, 2);
+      message = ok; return refresh();
+    }).catch(fail);
+  };
+  if (t.dataset.agentosPatternGoal) {
+    const title = val("agentos-pattern-title");
+    if (!title) { message = "先填新目标标题"; void refresh(); return; }
+    show(invoke("agentos_pattern_create_goal", {
+      key: t.dataset.agentosPatternGoal, title, input: title,
+      budgetLimit: Number(val("agentos-pattern-budget")) || 10,
+    }), "已从模板建目标（任务图已展开）");
+  }
+  if (t.dataset.agentosPatternCopy) {
+    const key = t.dataset.agentosPatternCopy;
+    show(invoke("agentos_pattern_copy",
+      { key, newKey: `${key}_copy_${Date.now() % 100000}` }), "模板已复制");
+  }
+  if (t.dataset.agentosPatternDel) {
+    show(invoke("agentos_pattern_delete",
+      { key: t.dataset.agentosPatternDel }), "模板已删除");
+  }
+  if (t.dataset.agentosPatternEdit) {
+    const tpl = patternTpls.find((x) => x.key === t.dataset.agentosPatternEdit);
+    const box = document.getElementById("agentos-pattern-json") as
+      HTMLTextAreaElement | null;
+    if (tpl && box) {
+      box.value = JSON.stringify({ key: tpl.key, name: tpl.name,
+        description: tpl.description, stages: tpl.stages }, null, 2);
+      message = `模板 ${tpl.key} 已载入编辑框，改后点保存（留版本）`;
+    }
+  }
+  if (t.id === "agentos-pattern-save") {
+    try {
+      const obj = JSON.parse(val("agentos-pattern-json")) as PatternTpl;
+      show(invoke("agentos_pattern_save", {
+        key: obj.key, name: obj.name, description: obj.description ?? "",
+        stagesJson: JSON.stringify(obj.stages ?? []),
+      }), "模板已保存");
+    } catch (e) { fail(`模板 JSON 解析失败: ${String(e)}`); }
+  }
+  if (t.dataset.agentosTeamApply) {
+    if (!boardCurrent) { message = "先在项目工作空间选中项目"; void refresh(); return; }
+    show(invoke("agentos_team_preset_apply",
+      { key: t.dataset.agentosTeamApply, boardId: boardCurrent }),
+      "团队预设已套用到项目（仅路由建议，未绑账号）");
+  }
+  if (t.id === "agentos-lib-plan") {
+    void invoke<{ plan: { name: string }[] }>("agentos_skill_load_plan",
+      { query: val("agentos-lib-query"), maxSkills: 3 })
+      .then((r) => {
+        libPlanNames = r.plan.map((p) => p.name);
+        patternOut = JSON.stringify(r, null, 2);
+        message = libPlanNames.length
+          ? `计划预览 ${libPlanNames.length} 个技能，未加载正文，确认后点确认加载`
+          : "无匹配技能";
+        return refresh();
+      }).catch(fail);
+  }
+  if (t.id === "agentos-lib-confirm") {
+    if (!libPlanNames.length) { message = "先做加载计划预览"; void refresh(); return; }
+    show(invoke("agentos_skill_load_confirm",
+      { namesJson: JSON.stringify(libPlanNames) }), "已确认加载计划内技能");
+  }
+  if (t.id === "agentos-lib-coll-save") {
+    const names = val("agentos-lib-coll-skills").split(/[,，]/)
+      .map((x) => x.trim()).filter(Boolean);
+    show(invoke("agentos_skill_collection_save", {
+      name: val("agentos-lib-coll-name"), description: "",
+      skillNamesJson: JSON.stringify(names),
+    }), "Collection 已保存");
+  }
+  if (t.id === "agentos-lib-assign-preview" ||
+      t.id === "agentos-lib-assign-confirm") {
+    show(invoke("agentos_skill_assign", {
+      skillName: val("agentos-lib-assign-skill"),
+      targetKind: (document.getElementById("agentos-lib-assign-kind") as
+        HTMLSelectElement)?.value ?? "role",
+      targetId: val("agentos-lib-assign-target"),
+      confirmed: t.id === "agentos-lib-assign-confirm",
+    }), t.id === "agentos-lib-assign-confirm"
+      ? "技能已分发" : "分发预览（未落库）");
+  }
+});

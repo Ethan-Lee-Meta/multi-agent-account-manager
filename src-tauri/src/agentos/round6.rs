@@ -1321,6 +1321,13 @@ fn load_skill_metas(s: &Store) -> Result<Vec<SkillMeta>, String> {
   rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+/// 阶段 3 技能中央库复用：按任务描述匹配（元数据+分数，不含正文）。
+pub(crate) fn match_skills_by_query(
+  s: &super::store::Store, query: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+  Ok(match_skills(query, &load_skill_metas(s)?))
+}
+
 /// 导入 SKILL.md：同名视为更新（旧正文留版本快照，version+1）。
 #[tauri::command]
 pub fn agentos_skill_import(

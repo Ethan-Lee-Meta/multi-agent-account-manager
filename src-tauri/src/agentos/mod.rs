@@ -28,6 +28,7 @@ pub mod board;
 pub mod desk;
 pub mod omp;
 pub mod research;
+pub mod patterns;
 pub mod store;
 
 use rusqlite::params;
@@ -335,6 +336,18 @@ pub fn agentos_create_goal(
   budget_limit: f64,
 ) -> Result<Goal, String> {
   with_store(&app, |s| {
+    let tnodes = builtin_templates().into_iter()
+      .find(|(k, _)| *k == template)
+      .map(|(_, n)| n).unwrap_or_default();
+    create_goal_in_store(s, title, input, template, budget_limit, &tnodes)
+  })
+}
+
+/// 目标+任务图创建（内置模板与阶段 3 模式模板共用同一路径）。
+pub(crate) fn create_goal_in_store(
+  s: &Store, title: String, input: String, template: String,
+  budget_limit: f64, tnodes: &[TemplateNode],
+) -> Result<Goal, String> {
     let goal = Goal {
       id: uuid::Uuid::new_v4().to_string(),
       title,
@@ -353,12 +366,12 @@ pub fn agentos_create_goal(
       )
       .map_err(|e| e.to_string())?;
     // 模板展开为任务图
-    if let Some((_, tnodes)) = builtin_templates().into_iter().find(|(k, _)| *k == template) {
+    {
       let ids: HashMap<String, String> = tnodes
         .iter()
         .map(|t| (t.key.clone(), uuid::Uuid::new_v4().to_string()))
         .collect();
-      for t in &tnodes {
+      for t in tnodes {
         let deps: Vec<String> = t.depends_on.iter().filter_map(|d| ids.get(d).cloned()).collect();
         s.conn
           .execute(
@@ -372,7 +385,6 @@ pub fn agentos_create_goal(
     }
     s.append_event(&goal.id, "goal.created", &goal.title)?;
     Ok(goal)
-  })
 }
 
 pub(crate) fn load_nodes(s: &Store, goal_id: &str) -> Result<Vec<TaskNode>, String> {
