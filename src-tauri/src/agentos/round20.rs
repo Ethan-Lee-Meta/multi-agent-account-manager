@@ -351,7 +351,7 @@ fn provenance_value(s: &Store) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-pub fn agentos_provenance_get(
+pub fn agentos_provenance_policy_get(
   app: AppHandle,
 ) -> Result<serde_json::Value, String> {
   with_store(&app, provenance_value)

@@ -746,7 +746,7 @@ mod a2a_agui_tests {
   fn a2a_card_and_rpc_lifecycle() {
     let s = Store::open_memory().unwrap();
     s.conn.execute(
-      "INSERT INTO canvas_projects VALUES('c123456789','我的画布','peer',0,0,'',0,0)",
+      "INSERT INTO canvas_projects(id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,version) VALUES('c123456789','我的画布','peer',0,0,'',0,0,1)",
       []).unwrap();
     let card = build_agent_card(&s, "http://127.0.0.1:18787").unwrap();
     assert_eq!(card["name"], "AgentOS");

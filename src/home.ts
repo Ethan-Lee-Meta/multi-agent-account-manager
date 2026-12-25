@@ -1,0 +1,654 @@
+// AgentOS「总控」首页（阶段 0：首页 A + 研究报告闭环）。
+// 左侧导航 + 总控/Hub/审批/运行记录/设置子视图；项目/目标/技能模式/知识库
+// 跳转到既有 agentos tab，账号跳转到 chats tab（经 agentos-nav 自定义事件通知 main.ts）。
+import { invoke } from "@tauri-apps/api/core";
+import { dispatchGoal } from "./agentos";
+
+type HomeGoal = {
+  id: string; title: string; status: string;
+  budgetLimit: number; budgetSpent: number; createdAtMs: number;
+};
+type PendingApproval = { goalId: string; goalTitle: string; nodeId: string; title: string };
+type RunningNode = { goalId: string; goalTitle: string; nodeId: string; title: string; status: string };
+type Safety = { autoApprove: boolean; autoSwitch: boolean };
+type HomeOverview = {
+  goals: HomeGoal[]; runningGoals: number;
+  pendingApprovals: PendingApproval[]; runningNodes: RunningNode[];
+  safety: Safety;
+};
+type Account = { providerId: string; uuid: string; alias: string; authState: string };
+type GoalNode = { id: string; title: string; kind: string; status: string; output?: string };
+type Acceptance = { goalId: string; rows: { criterion: string; evidence: string; status: string }[] };
+type SnapMsg = { role: string; content: string; status: string; createdAtMs: number };
+type Snap = {
+  accounts?: Account[];
+  cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[];
+};
+
+type View = "home" | "hub" | "approvals" | "runs" | "settings";
+
+let view: View = "home";
+let overview: HomeOverview | null = null;
+let accounts: Account[] = [];
+let safety: Safety = { autoApprove: false, autoSwitch: false };
+let loadError = ""; // 读操作降级标注（不静默吞）
+let actionError = "";
+let notice = "";
+let refreshing = false;
+
+// 总控表单状态（模块级保存，局部 paint 不丢）
+let topic = "";
+let mode = "parallel"; // parallel=并行调研 / peer / review
+let budget = "10";
+let accountKey = ""; // `${providerId}|${uuid}`
+let subtopicsText = "";
+let subtopicsSource: "" | "commander" | "default" = "";
+let planning = false;
+let creating = false;
+let dispatchingGoalId = "";
+let pendingPlan: { goal: HomeGoal; nodes: GoalNode[]; approvalNodeId: string; dispatched: boolean } | null = null;
+
+// Goal 详情展开
+let expandedGoalId = "";
+let detailNodes: GoalNode[] = [];
+let detailAcceptance: Acceptance | null = null;
+let detailError = "";
+let detailReport = "";
+let detailLoading = false;
+
+function esc(s: string): string {
+  return String(s ?? "").replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  running: "运行中", active: "进行中", pending: "待处理", draft: "草稿",
+  done: "已完成", completed: "已完成", failed: "失败", paused: "已暂停",
+  awaiting_approval: "待审批", pending_approval: "待审批",
+  approved: "已批准", rejected: "已否决", cancelled: "已取消", canceled: "已取消",
+  blocked: "已阻塞", ready: "就绪", skipped: "已跳过", planned: "已计划",
+  pass: "通过", fail: "未通过", unverified: "未验证", compensated: "已补偿",
+};
+function statusLabel(s: string): string { return STATUS_LABEL[s] ?? s; }
+function authLabel(s: string): string {
+  return s === "authenticated" ? "在线" : s === "logged_out" ? "未登录" : "状态未知";
+}
+function isTerminal(status: string): boolean {
+  return ["done", "completed", "failed", "cancelled", "canceled", "rejected"].includes(status);
+}
+
+function selectedAccount(): Account | null {
+  return accounts.find((a) => `${a.providerId}|${a.uuid}` === accountKey) ?? null;
+}
+function subtopicLines(): string[] {
+  return subtopicsText.split("\n").map((l) => l.trim()).filter(Boolean);
+}
+function estimateCalls(): { sub: number; total: number; assumed: boolean } {
+  const n = subtopicLines().length;
+  const sub = n > 0 ? n : 5;
+  // 子题 + 评审 + 报告 + 验收
+  return { sub, total: sub + 3, assumed: n === 0 };
+}
+
+function paint(): void {
+  const el = document.getElementById("home-panel");
+  if (!el) return;
+  const ae = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+  const focus = ae && el.contains(ae) && ae.id
+    ? { id: ae.id, start: ae.selectionStart, end: ae.selectionEnd }
+    : null;
+  el.innerHTML = panelHtml();
+  if (focus) {
+    const next = document.getElementById(focus.id) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (next) {
+      next.focus();
+      try { next.setSelectionRange(focus.start, focus.end); } catch { /* select 等无选区 */ }
+    }
+  }
+}
+
+async function refresh(): Promise<void> {
+  if (refreshing) return;
+  refreshing = true;
+  const errors: string[] = [];
+  try {
+    const [ov, snap] = await Promise.allSettled([
+      invoke<HomeOverview>("agentos_home_overview"),
+      invoke<Snap>("get_manager_state"),
+    ]);
+    if (ov.status === "fulfilled") {
+      overview = ov.value;
+      if (ov.value.safety) safety = ov.value.safety;
+    } else {
+      errors.push(`总览加载失败（agentos_home_overview）：${String(ov.reason)}`);
+    }
+    if (snap.status === "fulfilled") {
+      accounts = snap.value.accounts ?? [];
+      if (!selectedAccount() && accounts.length) {
+        const first = accounts.find((a) => a.authState === "authenticated") ?? accounts[0];
+        accountKey = `${first.providerId}|${first.uuid}`;
+      }
+    } else {
+      errors.push(`账号列表加载失败（get_manager_state）：${String(snap.reason)}`);
+    }
+    loadError = errors.join("；");
+  } finally {
+    refreshing = false;
+    paint();
+  }
+}
+
+// 运行中有节点/派发时定时刷新（仅首页可见时），paint 保留输入焦点
+setInterval(() => {
+  if (!document.getElementById("home-panel")) return;
+  if (dispatchingGoalId || (overview?.runningNodes.length ?? 0) > 0) void refresh();
+}, 8000);
+
+export function renderHomeTab(): string {
+  void refresh();
+  return `<div id="home-panel">${panelHtml()}</div>`;
+}
+
+function navHtml(): string {
+  const pending = overview?.pendingApprovals.length ?? 0;
+  const item = (label: string, nav: string, active: boolean, badge = 0) =>
+    `<button class="home-nav-item ${active ? "active" : ""}" data-home-nav="${nav}" type="button">
+       <span>${label}</span>${badge > 0 ? `<span class="home-badge">${badge}</span>` : ""}
+     </button>`;
+  return `<nav class="home-nav" aria-label="AgentOS 导航">
+    ${item("总控", "view:home", view === "home")}
+    ${item("项目", "tab:agentos", false)}
+    ${item("目标", "tab:agentos", false)}
+    ${item("Agent Hub", "view:hub", view === "hub", overview?.runningNodes.length ?? 0)}
+    ${item("账号", "tab:chats", false)}
+    ${item("技能模式", "tab:agentos", false)}
+    ${item("知识库", "tab:agentos", false)}
+    ${item("审批", "view:approvals", view === "approvals", pending)}
+    ${item("运行记录", "view:runs", view === "runs")}
+    ${item("设置", "view:settings", view === "settings")}
+  </nav>`;
+}
+
+function bannersHtml(): string {
+  return `
+    ${loadError ? `<div class="home-error">数据降级：${esc(loadError)}（页面其余部分仍可用）</div>` : ""}
+    ${actionError ? `<div class="home-error">${esc(actionError)}</div>` : ""}
+    ${notice ? `<div class="aos-msg">${esc(notice)}</div>` : ""}`;
+}
+
+function accountBarHtml(): string {
+  const online = accounts.filter((a) => a.authState === "authenticated").length;
+  const pending = overview?.pendingApprovals.length ?? 0;
+  return `<div class="home-head">
+    <div>
+      <h2 class="home-title">总控</h2>
+      <div class="aos-meta">账号 ${online}/${accounts.length} 在线 · 运行中目标 ${overview?.runningGoals ?? 0} 个</div>
+    </div>
+    <div class="aos-row">
+      ${pending > 0
+        ? `<button class="aos-btn" data-home-nav="view:approvals" type="button">待审批 <span class="home-badge">${pending}</span></button>`
+        : `<span class="aos-badge">无待审批</span>`}
+      <button class="aos-btn" id="home-refresh" type="button">刷新</button>
+    </div>
+  </div>`;
+}
+
+function composerHtml(): string {
+  const est = estimateCalls();
+  const budgetNum = Number(budget) || 0;
+  const accOptions = accounts.length
+    ? accounts.map((a) => {
+        const key = `${a.providerId}|${a.uuid}`;
+        return `<option value="${esc(key)}" ${key === accountKey ? "selected" : ""}>${esc(a.providerId)} · ${esc(a.alias || "账号")} · ${esc(a.uuid.slice(0, 8))}… · ${authLabel(a.authState)}</option>`;
+      }).join("")
+    : `<option value="">（无可用账号，请先到「账号」登录）</option>`;
+  const research = mode === "parallel";
+  return `<section class="aos-card">
+    <h3>新建研究报告</h3>
+    <input class="aos-input" id="home-topic" placeholder="研究主题，如：2026 年多 Agent 协作框架对比" value="${esc(topic)}" />
+    <div class="home-form-grid">
+      <label class="home-field"><span>模式</span>
+        <select class="aos-select" id="home-mode">
+          <option value="parallel" ${mode === "parallel" ? "selected" : ""}>并行调研（子题并行 + 评审 + 报告）</option>
+          <option value="peer" ${mode === "peer" ? "selected" : ""}>PEER</option>
+          <option value="review" ${mode === "review" ? "selected" : ""}>评审流</option>
+        </select>
+      </label>
+      <label class="home-field"><span>派发账号</span>
+        <select class="aos-select" id="home-account">${accOptions}</select>
+      </label>
+      <label class="home-field"><span>预算上限</span>
+        <input class="aos-input" id="home-budget" type="number" min="0" step="1" value="${esc(budget)}" />
+      </label>
+    </div>
+    ${research ? `
+    <div class="aos-meta">预算预估：<span class="home-estimate">≈ ${est.total} 次</span>账号调用（子题 ${est.sub}${est.assumed ? "（暂按 5 个估算，拆子题后更新）" : ""} + 评审 1 + 报告 1 + 验收 1；指挥官拆子题另计 1 次）
+      ${budgetNum > 0 && budgetNum < est.total ? `<span class="home-warn">预算上限 ${budgetNum} 低于预估 ${est.total}，可能中途熔断</span>` : ""}
+    </div>
+    <div class="aos-row">
+      <button class="aos-btn" id="home-plan" type="button" ${planning ? "disabled" : ""}>${planning ? "指挥官拆解中…（等待账号回复）" : "指挥官拆子题"}</button>
+      <span class="aos-meta">${accounts.length ? "用所选账号拆解主题，子题可再编辑" : "无账号时将填入默认角度清单（未用指挥官）"}</span>
+    </div>
+    <label class="home-field"><span>子题清单（每行一个，最多 12 个，可编辑）${subtopicsSource === "commander" ? " · 来自指挥官" : subtopicsSource === "default" ? " · 默认角度（未用指挥官）" : ""}</span>
+      <textarea class="aos-input home-textarea" id="home-subtopics" rows="6" placeholder="先点「指挥官拆子题」，或直接手写子题，每行一个">${esc(subtopicsText)}</textarea>
+    </label>
+    <div class="aos-row">
+      <button class="aos-btn primary" id="home-create" type="button" ${creating ? "disabled" : ""}>${creating ? "创建中…" : "确认子题并创建"}</button>
+      <span class="aos-meta">创建后先出待确认计划卡，批准后才派发</span>
+    </div>` : `
+    <div class="aos-msg">「${mode === "peer" ? "PEER" : "评审流"}」模式暂不在总控页直接创建，请到目标页用对应模板创建。
+      <button class="aos-btn" data-home-nav="tab:agentos" type="button">去目标页</button>
+    </div>`}
+  </section>`;
+}
+
+function pendingPlanHtml(): string {
+  if (!pendingPlan) return "";
+  const { goal, nodes, approvalNodeId, dispatched } = pendingPlan;
+  const acc = selectedAccount();
+  return `<section class="aos-card home-plan-card">
+    <h3>待确认计划：${esc(goal.title)}</h3>
+    <div class="aos-meta">状态 ${esc(statusLabel(goal.status))} · 预算上限 ${goal.budgetLimit} · 共 ${nodes.length} 个节点
+      ${approvalNodeId ? "" : " · 未找到 approval 节点，批准时将直接派发"}</div>
+    <div class="aos-grid">
+      ${nodes.map((n) => `<div class="aos-item"><span class="aos-title">${esc(n.title)}</span>
+        <span class="aos-meta">${esc(n.kind)} · ${esc(statusLabel(n.status))}</span></div>`).join("")
+        || `<div class="aos-empty">节点列表为空（agentos_list_nodes 无返回）</div>`}
+    </div>
+    ${dispatched
+      ? `<div class="aos-msg">已批准并派发，节点进度见下方目标卡 / Agent Hub。</div>`
+      : `<div class="aos-row">
+          <button class="aos-btn primary" id="home-approve-dispatch" type="button"
+            ${dispatchingGoalId ? "disabled" : ""}>${dispatchingGoalId === goal.id ? "派发中…" : "批准并开始派发"}</button>
+          <span class="aos-meta">派发账号：${acc ? `${esc(acc.providerId)} · ${esc(acc.alias || acc.uuid.slice(0, 8))}` : "未选择（请先在上方选择账号）"}</span>
+        </div>`}
+  </section>`;
+}
+
+function goalDetailHtml(goalId: string): string {
+  if (expandedGoalId !== goalId) return "";
+  if (detailLoading) return `<div class="aos-meta">加载节点与验收对照中…</div>`;
+  return `<div class="home-detail">
+    ${detailError ? `<div class="home-error">${esc(detailError)}</div>` : ""}
+    <div class="aos-grid">
+      ${detailNodes.map((n) => `<div class="aos-item"><span class="aos-title">${esc(n.title)}</span>
+        <span class="aos-meta">${esc(n.kind)} · ${esc(statusLabel(n.status))}</span></div>`).join("")
+        || `<div class="aos-empty">暂无节点</div>`}
+    </div>
+    ${detailAcceptance ? `
+    <table class="home-table">
+      <thead><tr><th>验收标准</th><th>证据</th><th>状态</th></tr></thead>
+      <tbody>${detailAcceptance.rows.map((r) => `<tr>
+        <td>${esc(r.criterion)}</td><td>${esc(r.evidence)}</td>
+        <td><span class="aos-badge">${esc(statusLabel(r.status))}</span></td></tr>`).join("")
+        || `<tr><td colspan="3">暂无验收行</td></tr>`}</tbody>
+    </table>` : ""}
+    <div class="aos-row">
+      <button class="aos-btn" data-home-report="${esc(goalId)}" type="button">查看报告</button>
+      <button class="aos-btn" data-home-dispatch="${esc(goalId)}" type="button"
+        ${dispatchingGoalId ? "disabled" : ""}>${dispatchingGoalId === goalId ? "派发中…" : "用所选账号派发"}</button>
+    </div>
+    ${detailReport ? `<pre class="home-pre">${esc(detailReport)}</pre>` : ""}
+  </div>`;
+}
+
+function goalsHtml(): string {
+  const goals = (overview?.goals ?? []).filter((g) => !isTerminal(g.status));
+  return `<section class="aos-card">
+    <h3>进行中的目标</h3>
+    ${goals.length ? `<div class="aos-grid">${goals.map((g) => `
+      <div class="aos-item ${expandedGoalId === g.id ? "active" : ""}">
+        <button class="aos-title" data-home-goal="${esc(g.id)}" type="button">${esc(g.title)}</button>
+        <span class="aos-meta">${esc(statusLabel(g.status))} · 预算 ${g.budgetSpent}/${g.budgetLimit}
+          · ${new Date(g.createdAtMs).toLocaleString()}</span>
+        ${goalDetailHtml(g.id)}
+      </div>`).join("")}</div>`
+    : `<div class="aos-empty">暂无进行中的目标，在上方输入研究主题开始。</div>`}
+  </section>`;
+}
+
+function hubHtml(): string {
+  const rows = overview?.runningNodes ?? [];
+  return `<section class="aos-card"><h3>Agent Hub · 运行中的账号会话</h3>
+    ${rows.length ? `<div class="aos-grid">${rows.map((n) => `
+      <div class="aos-item"><span class="aos-title">${esc(n.title)}</span>
+      <span class="aos-meta">目标：${esc(n.goalTitle)} · 节点 ${esc(n.nodeId.slice(0, 8))}… · ${esc(statusLabel(n.status))}</span></div>`).join("")}</div>`
+    : `<div class="aos-empty">当前没有运行中的节点。派发目标后，正在执行的账号会话会出现在这里。</div>`}
+  </section>`;
+}
+
+function approvalsHtml(): string {
+  const rows = overview?.pendingApprovals ?? [];
+  return `<section class="aos-card"><h3>审批 · 待确认计划</h3>
+    ${rows.length ? `<div class="aos-grid">${rows.map((p) => `
+      <div class="aos-item"><span class="aos-title">${esc(p.title)}</span>
+        <span class="aos-meta">目标：${esc(p.goalTitle)}</span>
+        <span class="aos-row">
+          <button class="aos-btn primary" data-home-approve="${esc(p.nodeId)}" type="button">批准</button>
+          <button class="aos-btn" data-home-reject="${esc(p.nodeId)}" type="button">否决</button>
+        </span></div>`).join("")}</div>`
+    : `<div class="aos-empty">没有待审批项。新建研究报告后，待确认计划会出现在这里。</div>`}
+  </section>`;
+}
+
+function runsHtml(): string {
+  const goals = overview?.goals ?? [];
+  return `<section class="aos-card"><h3>运行记录</h3>
+    ${goals.length ? `<table class="home-table">
+      <thead><tr><th>目标</th><th>状态</th><th>预算消耗</th><th>创建时间</th></tr></thead>
+      <tbody>${goals.map((g) => `<tr><td>${esc(g.title)}</td>
+        <td><span class="aos-badge">${esc(statusLabel(g.status))}</span></td>
+        <td>${g.budgetSpent}/${g.budgetLimit}</td>
+        <td>${new Date(g.createdAtMs).toLocaleString()}</td></tr>`).join("")}</tbody></table>`
+    : `<div class="aos-empty">暂无运行记录。</div>`}
+  </section>`;
+}
+
+function settingsHtml(): string {
+  return `<section class="aos-card"><h3>设置 · 安全开关</h3>
+    <div class="aos-meta">默认全部关闭。开启后请确认你清楚风险，随时可关回。</div>
+    <label class="home-switch-row">
+      <input type="checkbox" id="home-safety-approve" ${safety.autoApprove ? "checked" : ""} />
+      <span><strong>自动审批</strong>
+        <span class="aos-meta">开启后计划确认节点将自动批准、不再等你确认，派发可能在你没看过计划时就开始消耗账号额度。</span></span>
+    </label>
+    <label class="home-switch-row">
+      <input type="checkbox" id="home-safety-switch" ${safety.autoSwitch ? "checked" : ""} />
+      <span><strong>自动切号</strong>
+        <span class="aos-meta">开启后账号限额/失败时自动换其他账号继续，任务内容会发到你没指定的账号上。</span></span>
+    </label>
+    ${safety.autoApprove || safety.autoSwitch
+      ? `<div class="home-error">风险提示：${[safety.autoApprove ? "自动审批" : "", safety.autoSwitch ? "自动切号" : ""].filter(Boolean).join("、")}已开启，相关确认与账号选择将不再逐次征求你的同意。</div>`
+      : ""}
+  </section>`;
+}
+
+function panelHtml(): string {
+  const body = view === "hub" ? hubHtml()
+    : view === "approvals" ? approvalsHtml()
+    : view === "runs" ? runsHtml()
+    : view === "settings" ? settingsHtml()
+    : `${composerHtml()}${pendingPlanHtml()}${goalsHtml()}`;
+  return `<div class="home-wrap">
+    ${navHtml()}
+    <main class="home-main">
+      ${accountBarHtml()}
+      ${bannersHtml()}
+      ${body}
+    </main>
+  </div>`;
+}
+
+// ---- 动作 ----
+
+function fail(e: unknown): void {
+  actionError = String(e);
+  paint();
+}
+
+function defaultAngles(t: string): string[] {
+  return [
+    `${t}：背景与现状`,
+    `${t}：核心问题与关键概念`,
+    `${t}：主要观点与证据`,
+    `${t}：数据与案例`,
+    `${t}：风险、争议与局限`,
+    `${t}：趋势与展望`,
+  ];
+}
+
+async function waitReply(providerId: string, uuid: string, sinceMs: number): Promise<string> {
+  const started = Date.now();
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const snap = await invoke<Snap>("get_manager_state").catch(() => null);
+    const chat = snap?.cueDirectChats?.find(
+      (c) => (c.providerId ?? "") === providerId && c.accountUuid === uuid);
+    const msg = chat?.messages.filter(
+      (m) => m.role === "assistant" && m.createdAtMs >= sinceMs && m.content.trim()).pop();
+    if (msg && !["streaming", "pending", "sending"].includes(msg.status)) return msg.content;
+    if ((Date.now() - started) / 1000 >= 360) {
+      throw new Error("等待指挥官账号回复超时（360 秒），可重试或手写子题");
+    }
+  }
+}
+
+async function planWithCommander(): Promise<void> {
+  actionError = ""; notice = "";
+  const t = topic.trim();
+  if (!t) { actionError = "先输入研究主题"; paint(); return; }
+  const acc = selectedAccount();
+  if (!acc) {
+    subtopicsText = defaultAngles(t).join("\n");
+    subtopicsSource = "default";
+    notice = "无可用账号，已填入默认角度清单（未用指挥官拆解），可直接编辑后创建。";
+    paint();
+    return;
+  }
+  planning = true; paint();
+  try {
+    const prompt = await invoke<string>("agentos_plan_prompt", { title: t, input: t });
+    const since = Date.now();
+    await invoke("send_direct_message",
+      { providerId: acc.providerId, uuid: acc.uuid, content: prompt, attachments: undefined });
+    const reply = await waitReply(acc.providerId, acc.uuid, since);
+    const subs = await invoke<string[]>("agentos_plan_parse", { text: reply });
+    if (subs.length) {
+      subtopicsText = subs.join("\n");
+      subtopicsSource = "commander";
+      notice = `指挥官已拆出 ${subs.length} 个子题，可编辑后确认创建。`;
+    } else {
+      subtopicsText = defaultAngles(t).join("\n");
+      subtopicsSource = "default";
+      notice = "指挥官回复未能解析出子题，已填入默认角度清单（未用指挥官结果），可编辑后创建。";
+    }
+  } catch (e) {
+    fail(e);
+  } finally {
+    planning = false;
+    paint();
+  }
+}
+
+async function createResearch(): Promise<void> {
+  actionError = ""; notice = "";
+  const t = topic.trim();
+  const subs = subtopicLines();
+  if (!t) { actionError = "先输入研究主题"; paint(); return; }
+  if (!subs.length) { actionError = "子题清单为空：先拆子题或手写，每行一个"; paint(); return; }
+  creating = true; paint();
+  try {
+    const goal = await invoke<HomeGoal>("agentos_research_create", {
+      title: t, topic: t, subtopics: subs, budgetLimit: Number(budget) || 0,
+    });
+    let nodes: GoalNode[] = [];
+    try {
+      nodes = await invoke<GoalNode[]>("agentos_list_nodes", { goalId: goal.id });
+    } catch (e) {
+      actionError = `目标已创建，但节点列表加载失败：${String(e)}`;
+    }
+    const approval = nodes.find((n) =>
+      n.kind.includes("approval") || n.status.includes("approval") ||
+      n.title.includes("确认") || n.title.includes("批准"));
+    pendingPlan = { goal, nodes, approvalNodeId: approval?.id ?? "", dispatched: false };
+    notice = "已创建研究报告目标，请确认下方计划后批准派发。";
+    await refresh();
+  } catch (e) {
+    fail(e);
+  } finally {
+    creating = false;
+    paint();
+  }
+}
+
+async function approveAndDispatch(): Promise<void> {
+  if (!pendingPlan) return;
+  actionError = ""; notice = "";
+  const acc = selectedAccount();
+  if (!acc) { actionError = "请先选择派发账号再批准派发"; paint(); return; }
+  const { goal, approvalNodeId } = pendingPlan;
+  dispatchingGoalId = goal.id; paint();
+  try {
+    if (approvalNodeId) {
+      await invoke("agentos_approve_node", { nodeId: approvalNodeId, approved: true });
+    } else {
+      notice = "未找到 approval 节点，已跳过批准直接派发。";
+    }
+    await dispatchGoal(goal.id, acc.providerId, acc.uuid);
+    if (pendingPlan?.goal.id === goal.id) pendingPlan.dispatched = true;
+    notice = `${notice ? notice + " " : ""}派发流程已结束，请在目标卡查看节点状态与验收对照。`;
+  } catch (e) {
+    fail(e);
+  } finally {
+    dispatchingGoalId = "";
+    await refresh();
+    if (expandedGoalId === goal.id) await loadDetail(goal.id);
+    paint();
+  }
+}
+
+async function dispatchExisting(goalId: string): Promise<void> {
+  actionError = ""; notice = "";
+  const acc = selectedAccount();
+  if (!acc) { actionError = "请先在上方选择派发账号"; paint(); return; }
+  dispatchingGoalId = goalId; paint();
+  try {
+    await dispatchGoal(goalId, acc.providerId, acc.uuid);
+    notice = "派发流程已结束，请查看节点状态与验收对照。";
+  } catch (e) {
+    fail(e);
+  } finally {
+    dispatchingGoalId = "";
+    await refresh();
+    if (expandedGoalId === goalId) await loadDetail(goalId);
+    paint();
+  }
+}
+
+async function loadDetail(goalId: string): Promise<void> {
+  detailLoading = true; detailError = ""; paint();
+  const errors: string[] = [];
+  const [nodes, acc] = await Promise.allSettled([
+    invoke<GoalNode[]>("agentos_list_nodes", { goalId }),
+    invoke<Acceptance>("agentos_research_acceptance", { goalId }),
+  ]);
+  detailNodes = nodes.status === "fulfilled" ? nodes.value : [];
+  if (nodes.status === "rejected") errors.push(`节点加载失败：${String(nodes.reason)}`);
+  detailAcceptance = acc.status === "fulfilled" ? acc.value : null;
+  if (acc.status === "rejected") errors.push(`验收对照加载失败（非研究报告目标可能无验收表）：${String(acc.reason)}`);
+  detailError = errors.join("；");
+  detailLoading = false;
+  paint();
+}
+
+async function decideApproval(nodeId: string, approved: boolean): Promise<void> {
+  actionError = ""; notice = "";
+  try {
+    await invoke("agentos_approve_node", { nodeId, approved });
+    notice = approved ? "已批准，可到总控目标卡派发。" : "已否决。";
+    await refresh();
+  } catch (e) {
+    fail(e);
+  }
+  paint();
+}
+
+async function saveSafety(next: Safety): Promise<void> {
+  actionError = ""; notice = "";
+  const prev = safety;
+  safety = next; paint();
+  try {
+    await invoke("agentos_safety_set", { autoApprove: next.autoApprove, autoSwitch: next.autoSwitch });
+    notice = "安全开关已保存。";
+  } catch (e) {
+    safety = prev;
+    fail(new Error(`安全开关保存失败，已恢复原值：${String(e)}`));
+    return;
+  }
+  paint();
+}
+
+async function loadSafety(): Promise<void> {
+  try {
+    safety = await invoke<Safety>("agentos_safety_get");
+  } catch (e) {
+    loadError = `安全开关读取失败（agentos_safety_get），下方显示总览中的值，可能不准：${String(e)}`;
+  }
+  paint();
+}
+
+// ---- 事件委托（document 级，只响应首页内元素） ----
+
+document.addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  if (!t.closest("#home-panel")) return;
+  const nav = t.closest<HTMLElement>("[data-home-nav]")?.dataset.homeNav;
+  if (nav) {
+    if (nav.startsWith("tab:")) {
+      window.dispatchEvent(new CustomEvent("agentos-nav", { detail: nav.slice(4) }));
+    } else if (nav.startsWith("view:")) {
+      view = nav.slice(5) as View;
+      actionError = "";
+      paint();
+      void refresh();
+      if (view === "settings") void loadSafety();
+    }
+    return;
+  }
+  if (t.closest("#home-refresh")) { void refresh(); return; }
+  if (t.closest("#home-plan")) { void planWithCommander(); return; }
+  if (t.closest("#home-create")) { void createResearch(); return; }
+  if (t.closest("#home-approve-dispatch")) { void approveAndDispatch(); return; }
+  const goalBtn = t.closest<HTMLElement>("[data-home-goal]");
+  if (goalBtn?.dataset.homeGoal) {
+    const id = goalBtn.dataset.homeGoal;
+    if (expandedGoalId === id) {
+      expandedGoalId = ""; detailReport = ""; paint();
+    } else {
+      expandedGoalId = id; detailReport = ""; detailNodes = []; detailAcceptance = null;
+      void loadDetail(id);
+    }
+    return;
+  }
+  const reportBtn = t.closest<HTMLElement>("[data-home-report]");
+  if (reportBtn?.dataset.homeReport) {
+    const goalId = reportBtn.dataset.homeReport;
+    void invoke<string>("agentos_goal_report", { goalId })
+      .then((r) => { detailReport = r || "（报告为空，目标可能尚未完成）"; paint(); })
+      .catch(fail);
+    return;
+  }
+  const dispatchBtn = t.closest<HTMLElement>("[data-home-dispatch]");
+  if (dispatchBtn?.dataset.homeDispatch) { void dispatchExisting(dispatchBtn.dataset.homeDispatch); return; }
+  const approveBtn = t.closest<HTMLElement>("[data-home-approve]");
+  if (approveBtn?.dataset.homeApprove) { void decideApproval(approveBtn.dataset.homeApprove, true); return; }
+  const rejectBtn = t.closest<HTMLElement>("[data-home-reject]");
+  if (rejectBtn?.dataset.homeReject) { void decideApproval(rejectBtn.dataset.homeReject, false); }
+});
+
+document.addEventListener("input", (ev) => {
+  const t = ev.target as HTMLInputElement | HTMLTextAreaElement;
+  if (!t.closest?.("#home-panel")) return;
+  if (t.id === "home-topic") topic = t.value;
+  else if (t.id === "home-budget") { budget = t.value; }
+  else if (t.id === "home-subtopics") {
+    subtopicsText = t.value;
+    // 仅更新预估行，避免整页 paint 打断输入：直接改 DOM 文案
+    const est = estimateCalls();
+    const meta = document.querySelector<HTMLElement>(".home-estimate");
+    if (meta) meta.textContent = `≈ ${est.total} 次`;
+  }
+});
+
+document.addEventListener("change", (ev) => {
+  const t = ev.target as HTMLInputElement | HTMLSelectElement;
+  if (!t.closest?.("#home-panel")) return;
+  if (t.id === "home-mode") { mode = t.value; paint(); }
+  else if (t.id === "home-account") { accountKey = t.value; paint(); }
+  else if (t.id === "home-budget") { budget = t.value; paint(); }
+  else if (t.id === "home-safety-approve") {
+    void saveSafety({ ...safety, autoApprove: (t as HTMLInputElement).checked });
+  } else if (t.id === "home-safety-switch") {
+    void saveSafety({ ...safety, autoSwitch: (t as HTMLInputElement).checked });
+  }
+});

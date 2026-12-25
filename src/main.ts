@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import { renderAgentosTab } from "./agentos";
 import { renderCanvasTab } from "./canvas";
+import { renderHomeTab } from "./home";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -3394,7 +3395,7 @@ function setChatPlatformFilter(next: string): void {
 
 const mobileCollapsedGroups = new Set<string>(loadStringSetStorage(MOBILE_COLLAPSED_GROUPS_KEY));
 type DesktopTab = "chats" | "contacts" | "pools" | "notes" | (string & {});
-let desktopTab: DesktopTab = "chats";
+let desktopTab: DesktopTab = "home";
 let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
@@ -3507,6 +3508,20 @@ function changeDesktopTab(next: DesktopTab): void {
     findDesktopExtensionTab(prev)?.onDeselect?.(buildDesktopExtensionContext(snapshot));
   }
 }
+
+// 总控首页左导航跳转（home.ts 发出）：项目/目标/技能模式/知识库→agentos，账号→chats
+window.addEventListener("agentos-nav", (ev) => {
+  const next = (ev as CustomEvent<string>).detail;
+  if (next !== "agentos" && next !== "chats" && next !== "home" && next !== "canvas") return;
+  trackFeature(`tab.${next}`);
+  changeDesktopTab(next);
+  desktopRailAiPage = 0;
+  desktopQuickMenuOpen = false;
+  lastSyncedDesktopLayoutKey = "";
+  syncDesktopOverlayActive();
+  rerenderPreservingScroll();
+  syncDesktopLeftPaneWidthToBackend(true);
+});
 
 function findRawSplitExtensionTab() {
   return getDesktopExtensionTabs().find((tab) => typeof tab.renderSplitStage === "function");
@@ -3764,6 +3779,8 @@ function computeDesktopOverlayShouldHide(): boolean {
     modal.kind !== "none" ||
     hasActiveExtensionModal() ||
     Boolean(findDesktopExtensionTab(desktopTab)?.hidesNativeWebview) ||
+    desktopTab === "home" ||
+    desktopTab === "canvas" ||
     !isDesktopSplitLeftVisible()
   );
 }
@@ -6540,7 +6557,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
   const splitExtTab = findSplitExtensionTab();
   const activeExtTab = findDesktopExtensionTab(desktopTab);
   const splitSegActive = desktopTab === "chats";
-  const splitModeControlHtml = !splitExtTab || activeExtTab?.fullWidthStage || desktopSocialSwitchMode === "rail"
+  const splitModeControlHtml = !splitExtTab || activeExtTab?.fullWidthStage || desktopTab === "home" || desktopTab === "canvas" || desktopSocialSwitchMode === "rail"
     ? ""
     : desktopTab === splitExtTab.id
       ? `<button class="lg-topbar-chip" data-split-view-mode="both" title="${tHtml("回到左右分屏")}" type="button">${tHtml("分屏")}</button>`
@@ -6564,10 +6581,12 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
         ${renderAppLogoSvg("glass-topbar-brand-img")}
         <span class="glass-topbar-title">AgentOS</span>
         <div class="lg-topbar-nav-chips">
+          <button class="lg-topbar-chip ${desktopTab === "home" ? "active" : ""}" data-desktop-tab="home" type="button">${tHtml("总控")}</button>
           <button class="lg-topbar-chip ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" type="button">${tHtml("通讯录")}</button>
           <button class="lg-topbar-chip ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" type="button">${tHtml("代理池")}</button>
           <button class="lg-topbar-chip ${desktopTab === "notes" ? "active" : ""}" data-desktop-tab="notes" type="button">${tHtml("笔记本")}</button>
           <button class="lg-topbar-chip ${desktopTab === "agentos" ? "active" : ""}" data-desktop-tab="agentos" type="button">${tHtml("目标")}</button>
+          <button class="lg-topbar-chip ${desktopTab === "canvas" ? "active" : ""}" data-desktop-tab="canvas" type="button">${tHtml("创作工作台")}</button>
           ${extTabsHtml}
           <button id="topbar-thanks-btn" class="lg-topbar-chip thanks-chip ${modal.kind === "thanks" ? "active" : ""}" title="${tHtml("特别感谢 · 赞赏支持名单")}" type="button">♥ ${tHtml("特别感谢")}</button>
           ${renderSponsorsTopbarChip()}
@@ -7488,6 +7507,8 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
     bodyHtml = renderDesktopChatsTab(state, desktopSearchQuery);
   } else if (desktopTab === "contacts") {
     bodyHtml = renderDesktopContactsTab(state, provider, desktopSearchQuery);
+  } else if (desktopTab === "home") {
+    bodyHtml = renderHomeTab();
   } else if (desktopTab === "agentos") {
     bodyHtml = renderAgentosTab();
   } else if (desktopTab === "canvas") {
@@ -19267,6 +19288,9 @@ function render(): void {
     "mobile-messages-search",
     "mobile-contact-search",
     "desktop-search-input",
+    "home-topic",
+    "home-subtopics",
+    "home-budget",
     "fp-split-list-search",
     "custom-site-name",
     "custom-site-short",
@@ -19415,6 +19439,7 @@ function render(): void {
     syncDesktopNoticeAutoDismiss(snapshot);
     const activeExtTab = findDesktopExtensionTab(desktopTab);
     const fullWidthExtStage = Boolean(activeExtTab?.fullWidthStage);
+    const fullWidthHomeCanvas = desktopTab === "home" || desktopTab === "canvas";
     const splitWorkspaceActive = isDesktopSplitWorkspaceActive();
     const splitLeftVisible = isDesktopSplitLeftVisible();
     const splitRightVisible = isDesktopSplitRightVisible();
@@ -19439,7 +19464,7 @@ function render(): void {
             splitLeftVisible
               ? `<div class="wx-seam-toggle-slot is-left">
                   ${
-                    fullWidthExtStage
+                    fullWidthExtStage || fullWidthHomeCanvas
                       ? ""
                       : `<button class="wx-seam-toggle-btn is-left ${desktopSidebarLayout.listVisible ? "active" : ""}" data-toggle-desktop-pane="list" title="${desktopSidebarLayout.listVisible ? tHtml("收起左侧列表") : tHtml("展开左侧列表")}" aria-label="${desktopSidebarLayout.listVisible ? tHtml("收起左侧列表") : tHtml("展开左侧列表")}" aria-expanded="${desktopSidebarLayout.listVisible ? "true" : "false"}" type="button">
                            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>
@@ -19448,8 +19473,10 @@ function render(): void {
                 </div>`
               : ""
           }
-          ${!fullWidthExtStage && splitLeftVisible ? renderDesktopMiddleColumn(snapshot, provider) : ""}
-          ${splitLeftVisible ? renderDesktopStageArea(snapshot, provider, isGroupsView) : ""}
+          ${fullWidthHomeCanvas && splitLeftVisible
+            ? `<main class="wx-stage home-stage">${desktopTab === "home" ? renderHomeTab() : renderCanvasTab()}</main>`
+            : `${!fullWidthExtStage && splitLeftVisible ? renderDesktopMiddleColumn(snapshot, provider) : ""}
+          ${splitLeftVisible ? renderDesktopStageArea(snapshot, provider, isGroupsView) : ""}`}
           ${
             splitWorkspaceActive && splitRightVisible && socialExtTab?.renderSplitStage && splitExtCtx
               ? (() => {

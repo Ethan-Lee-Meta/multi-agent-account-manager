@@ -9,18 +9,22 @@ export type CNode = {
 };
 type CEdge = { id: string; projectId: string; fromId: string; toId: string };
 type CProject = { id: string; title: string; template: string;
-  budgetLimit: number; budgetSpent: number; viewport: string; updatedAtMs: number };
+  budgetLimit: number; budgetSpent: number; viewport: string; updatedAtMs: number; version?: number };
 type CGraph = { project: CProject; nodes: CNode[]; edges: CEdge[] };
 type CRun = { id: string; projectId: string; status: string;
   startedAtMs: number; finishedAtMs: number; note: string };
 type CMaterial = { id: string; projectId: string; nodeId: string; kind: string;
-  name: string; content: string; createdAtMs: number };
+  name: string; content: string; createdAtMs: number; hash?: string };
+type CPool = { id: string; name: string; capability: string; strategy: string;
+  members: { providerId: string; accountUuid: string; label: string; priority: number }[] };
+type CTask = { projectId: string; projectTitle: string; nodeId: string;
+  nodeTitle: string; kind: string; status: string; detail: string; updatedAtMs: number };
 
 const KIND_LABEL: Record<string, string> = {
-  text: "文本", ai_image: "AI 出图", ai_video: "AI 视频", export: "导出", confirm: "选图确认", subcanvas: "子画布", condition: "条件分支", loop: "循环", fanout: "动态扇出", transform: "模板转换", http: "HTTP请求", aggregate: "聚合", classify: "问题分类", extract: "参数提取", mcp_tool: "MCP工具",
+  text: "文本输入", material_input: "素材输入", ai_write: "AI 写作", group: "分组框", ai_image: "AI 出图", ai_video: "AI 视频", export: "导出", confirm: "选图确认", subcanvas: "子画布", condition: "条件分支", loop: "循环", fanout: "动态扇出", transform: "模板转换", http: "HTTP请求", aggregate: "聚合", classify: "问题分类", extract: "参数提取", mcp_tool: "MCP工具",
 };
 const KIND_COLOR: Record<string, string> = {
-  text: "#60a5fa", ai_image: "#a78bfa", ai_video: "#f472b6", export: "#34d399", confirm: "#fbbf24", subcanvas: "#2dd4bf", condition: "#facc15", loop: "#38bdf8", fanout: "#fb923c", transform: "#a78bfa", http: "#34d399", aggregate: "#f472b6", classify: "#f97316", extract: "#22d3ee", mcp_tool: "#f472b6",
+  text: "#60a5fa", material_input: "#94a3b8", ai_write: "#38bdf8", group: "#64748b", ai_image: "#a78bfa", ai_video: "#f472b6", export: "#34d399", confirm: "#fbbf24", subcanvas: "#2dd4bf", condition: "#facc15", loop: "#38bdf8", fanout: "#fb923c", transform: "#a78bfa", http: "#34d399", aggregate: "#f472b6", classify: "#f97316", extract: "#22d3ee", mcp_tool: "#f472b6",
 };
 
 let projects: CProject[] = [];
@@ -32,6 +36,11 @@ let selectedNode = "";
 let connectFrom = "";
 let view = { x: 40, y: 40, scale: 0.8 };
 let running = false;
+let canvasTab: "apps" | "recent" | "pools" | "materials" | "tasks" | "editor" = "apps";
+let pools: CPool[] = [];
+let taskItems: CTask[] = [];
+let taskFilter = "all";
+let materialFilter = "all";
 type CSnap = { id: string; label: string; createdAtMs: number };
 let snapshots: CSnap[] = [];
 let canvasVars: Record<string, string> = {};
@@ -72,6 +81,9 @@ function esc(s: string): string {
 async function refresh(): Promise<void> {
   try {
     projects = await invoke<CProject[]>("agentos_canvas_list");
+    pools = await invoke<CPool[]>("agentos_canvas_pool_list").catch(() => []);
+    taskItems = await invoke<CTask[]>("agentos_canvas_task_center", { filter: taskFilter }).catch(() => []);
+    materials = await invoke<CMaterial[]>("agentos_canvas_materials", { projectId: "" }).catch(() => []);
     mcpServersCanvas = await invoke<typeof mcpServersCanvas>(
       "agentos_mcp_server_list").catch(() => []);
     if (graph) {
@@ -173,13 +185,126 @@ function appParamField(pm: CAppParam): string {
       type="${pm.paramType === "number" ? "number" : "text"}" value="${val}" /></label>`;
 }
 
+function visibleNodes(): CNode[] {
+  if (!graph) return [];
+  // 虚拟化：只渲染视口内节点（anarlog 教训，避免 WebView 全量 DOM）
+  const w = 1800 / view.scale, h = 900 / view.scale;
+  const x0 = -view.x / view.scale - 300, y0 = -view.y / view.scale - 300;
+  return graph.nodes.filter((n) => n.x >= x0 && n.x <= x0 + w && n.y >= y0 && n.y <= y0 + h);
+}
+const CAP_LABEL: Record<string, string> = { copy: "文案", image: "生图", video: "视频", review: "视觉审阅" };
+const TASK_LABEL: Record<string, string> = { all: "全部", running: "执行中",
+  awaiting_approval: "待审批", awaiting_pick: "待选图", awaiting_verify: "待核实",
+  download_failed: "下载失败", failed: "失败", done: "已完成" };
+function tabsHtml(): string {
+  const tabs: [typeof canvasTab, string][] = [["apps", "我的应用"], ["recent", "最近项目"],
+    ["pools", "能力池"], ["materials", "素材库"], ["tasks", "任务中心"]];
+  return `<div class="aos-row" style="margin-bottom:8px">
+    ${tabs.map(([k, label]) => `<button class="aos-btn ${canvasTab === k ? "primary" : ""}"
+      data-canvas-tab="${k}">${label}</button>`).join("")}
+    ${graph ? `<button class="aos-btn ${canvasTab === "editor" ? "primary" : ""}"
+      data-canvas-tab="editor">画布：${esc(graph.project.title)}</button>` : ""}
+    <button class="aos-btn" id="canvas-new-short">＋ 新建短片画布</button></div>`;
+}
+function appsHtml(): string {
+  return `<section class="aos-card"><h3>创作工作台</h3>
+    <div class="aos-sub">统一编排文本创作、多图筛选、图生视频与多 Agent 协作（能力池 ${pools.length} 个）</div>
+    ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
+    <div class="aos-grid">
+      <div class="aos-item"><strong>无限画布工作流</strong>
+        <div class="aos-meta">节点 DAG 编排脚本扩写、并发候选出图、并排选图确认与图生视频合成，SQLite 持久化与断点恢复。</div>
+        <div class="aos-row"><button class="aos-btn primary" data-canvas-new="blank">＋ 新建空白画布</button>
+        <button class="aos-btn" data-canvas-new="short_film">＋ 短片模板</button>
+        <button class="aos-btn" data-canvas-new="vertical_30s">＋ 30s 竖屏多镜头模板</button></div></div>
+      <div class="aos-item"><strong>多屏协同工作台</strong>
+        <div class="aos-meta">同屏并行操作多个 AI Agent、群聊与账号，适合实时对话与对比测试（见左侧「多屏工作台」）。</div></div>
+    </div>
+    <strong>最近画布项目 (${projects.length})</strong>
+    <div class="aos-grid">${projects.slice(0, 6).map((pr) =>
+      `<div class="aos-item"><button class="aos-title" data-canvas-open="${pr.id}">${esc(pr.title)}</button>
+       <div class="aos-meta">v${pr.version ?? 1} · ${esc(pr.template)} · 更新于 ${new Date(pr.updatedAtMs).toLocaleString()}</div></div>`).join("")
+      || `<div class="aos-empty">暂无项目</div>`}</div></section>`;
+}
+function recentHtml(): string {
+  return `<section class="aos-card"><h3>最近项目</h3>
+    <div class="aos-sub">所有无限画布项目本地持久化保存，应用重启不会丢失节点进度与原件。</div>
+    <div class="aos-row"><button class="aos-btn" data-canvas-new="blank">＋ 新建空白画布</button>
+    <button class="aos-btn" data-canvas-new="short_film">＋ 短片工作流模板</button></div>
+    <div class="aos-grid">${projects.map((pr) =>
+      `<div class="aos-item"><div class="aos-row"><button class="aos-title" data-canvas-open="${pr.id}">${esc(pr.title)}</button>
+       <span class="aos-meta">v${pr.version ?? 1} · 预算 ${pr.budgetSpent}/${pr.budgetLimit} · 更新于 ${new Date(pr.updatedAtMs).toLocaleString()}</span>
+       <button class="aos-btn" data-canvas-open="${pr.id}">进入画布</button>
+       <button class="aos-btn" data-canvas-delproj="${pr.id}">删除</button></div></div>`).join("")
+      || `<div class="aos-empty">暂无项目</div>`}</div></section>`;
+}
+function poolsHtml(): string {
+  return `<section class="aos-card"><h3>能力池调度</h3>
+    <div class="aos-sub">按「文案 / 生图 / 视频 / 视觉审阅」分组组织已登录账号，画布节点按优先级或并发负载路由执行。未绑定池时自动选择在线账号。</div>
+    ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
+    <div class="aos-row">
+      <input class="aos-input" id="pool-name" placeholder="池名，如：生图池" style="width:140px" />
+      <select class="aos-select" id="pool-cap" style="width:auto">
+        ${Object.entries(CAP_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+      <select class="aos-select" id="pool-strategy" style="width:auto">
+        <option value="priority">按优先级</option><option value="load">按并发负载</option></select>
+      <button class="aos-btn primary" id="pool-create">＋ 新建能力池</button></div>
+    <div class="aos-grid">${pools.map((pool) =>
+      `<div class="aos-item"><strong>${esc(pool.name)}</strong>
+       <span class="aos-meta">${CAP_LABEL[pool.capability] ?? pool.capability} · ${pool.strategy === "load" ? "负载路由" : "优先级路由"} · ${pool.members.length} 个账号</span>
+       ${pool.members.map((m) => `<div class="aos-meta">优先级 ${m.priority} · ${esc(m.label || m.accountUuid)}（${esc(m.providerId)}）</div>`).join("")}
+       <div class="aos-row">
+         <input class="aos-input" id="pool-m-provider-${pool.id}" placeholder="providerId" style="width:110px" />
+         <input class="aos-input" id="pool-m-uuid-${pool.id}" placeholder="账号 uuid" style="width:180px" />
+         <input class="aos-input" id="pool-m-label-${pool.id}" placeholder="备注名" style="width:110px" />
+         <input class="aos-input" id="pool-m-pri-${pool.id}" type="number" value="1" style="width:60px" />
+         <button class="aos-btn" data-pool-add="${pool.id}">加入账号</button>
+         <button class="aos-btn" data-pool-del="${pool.id}">删除池</button></div></div>`).join("")
+      || `<div class="aos-empty">尚未配置能力池。未绑定池时画布节点将自动选择在线账号。</div>`}</div></section>`;
+}
+function materialsHtml(): string {
+  const list = materials.filter((m) => materialFilter === "all"
+    || (materialFilter === "image" && /image|ai_image/.test(m.kind))
+    || (materialFilter === "video" && /video/.test(m.kind)));
+  return `<section class="aos-card"><h3>素材库 (${materials.length})</h3>
+    <div class="aos-sub">按 SHA-256 去重保存导入与生成的无损原件（图片 / 视频），支持原图预览与批量导出。</div>
+    <div class="aos-row">
+      ${[["all", "全部"], ["image", "图片"], ["video", "视频"]].map(([k, v]) =>
+        `<button class="aos-btn ${materialFilter === k ? "primary" : ""}" data-material-filter="${k}">${v}</button>`).join("")}
+      <input class="aos-input" id="material-import-name" placeholder="素材名" style="width:130px" />
+      <input class="aos-input" id="material-import-content" placeholder="素材 URL 或文本内容" style="flex:1;width:auto" />
+      <button class="aos-btn" id="material-import">导入素材</button>
+      <button class="aos-btn" id="material-export">导出全部原件</button></div>
+    <div class="aos-grid">${list.map((m) =>
+      `<div class="aos-item">[${esc(m.kind)}] ${esc(m.name)}
+       <div class="aos-meta">SHA-256 ${esc((m.hash ?? "").slice(0, 12))}… · ${new Date(m.createdAtMs).toLocaleString()}</div>
+       ${/^https?:/.test(m.content) && /image|ai_image/.test(m.kind)
+         ? `<img src="${esc(m.content)}" style="max-width:180px;border-radius:6px" />`
+         : `<div class="aos-meta">${esc(m.content.slice(0, 160))}</div>`}</div>`).join("")
+      || `<div class="aos-empty">当前筛选下暂无素材，可导入或运行工作流生成作品。</div>`}</div></section>`;
+}
+function tasksHtml(): string {
+  return `<section class="aos-card"><h3>任务中心 (${taskItems.length})</h3>
+    <div class="aos-sub">统一追踪远端创作队列、工具审批卡点、断网重连核实与失败原件重下。</div>
+    <div class="aos-row">${Object.entries(TASK_LABEL).map(([k, v]) =>
+      `<button class="aos-btn ${taskFilter === k ? "primary" : ""}" data-task-filter="${k}">${v}</button>`).join("")}</div>
+    <div class="aos-grid">${taskItems.map((t) =>
+      `<div class="aos-item"><button class="aos-title" data-canvas-open="${t.projectId}">${esc(t.projectTitle)}</button>
+       <span class="aos-meta">${esc(t.nodeTitle)}（${esc(KIND_LABEL[t.kind] ?? t.kind)}）· ${TASK_LABEL[t.status] ?? t.status}</span>
+       <div class="aos-meta">${esc(t.detail)}</div></div>`).join("")
+      || `<div class="aos-empty">当前筛选下暂无任务记录。</div>`}</div></section>`;
+}
 function panelHtml(): string {
+  if (canvasTab !== "editor") {
+    const body = canvasTab === "apps" ? appsHtml() : canvasTab === "recent" ? recentHtml()
+      : canvasTab === "pools" ? poolsHtml() : canvasTab === "materials" ? materialsHtml() : tasksHtml();
+    return `<div class="aos-wrap">${tabsHtml()}${body}</div>`;
+  }
   const projRows = projects.map((p) =>
     `<div class="aos-item"><div class="aos-row"><button class="aos-title" data-canvas-open="${p.id}">${esc(p.title)}</button>
      <span class="aos-meta">${esc(p.template)} · 预算 ${p.budgetSpent}/${p.budgetLimit}</span>
      <button class="aos-btn" data-canvas-delproj="${p.id}">删</button></div></div>`).join("");
   const sel = graph?.nodes.find((n) => n.id === selectedNode);
-  return `<div class="aos-wrap">
+  return `<div class="aos-wrap">${tabsHtml()}
     <section class="aos-card"><h3>创作工作台</h3>
     ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
     <div class="aos-row">
@@ -200,7 +325,14 @@ function panelHtml(): string {
     ${graph ? `
     <section class="aos-card"><div class="aos-row">
       <strong>${esc(graph.project.title)}</strong>
-      ${Object.keys(KIND_LABEL).map((k) => `<button class="aos-btn" data-canvas-add="${k}">+${KIND_LABEL[k]}</button>`).join("")}
+      <span class="aos-meta">已保存 v${graph.project.version ?? 1} · ${Math.round(view.scale * 100)}%</span>
+      <button class="aos-btn" id="canvas-save-version">保存</button>
+      <button class="aos-btn" id="canvas-fit">适应画布</button>
+      ${["text", "material_input", "ai_write", "ai_image", "confirm", "ai_video", "export", "group"]
+        .map((k) => `<button class="aos-btn" data-canvas-add="${k}">+${KIND_LABEL[k]}</button>`).join("")}
+      <details style="display:inline"><summary style="cursor:pointer;font-size:12px">更多节点</summary>
+      ${Object.keys(KIND_LABEL).filter((k) => !["text", "material_input", "ai_write", "ai_image", "confirm", "ai_video", "export", "group"].includes(k))
+        .map((k) => `<button class="aos-btn" data-canvas-add="${k}">+${KIND_LABEL[k]}</button>`).join("")}</details>
       <input class="aos-input" id="canvas-provider" placeholder="providerId" style="width:130px" />
       <input class="aos-input" id="canvas-account" placeholder="已登录账号 uuid" style="width:190px" />
       <button class="aos-btn primary" id="canvas-run" ${running ? "disabled" : ""}>▶ 运行画布</button>
@@ -255,7 +387,7 @@ function panelHtml(): string {
       background-image:radial-gradient(#24344d 1px,transparent 1px);background-size:24px 24px;border-radius:10px;cursor:move">
       <div id="canvas-world" style="position:absolute;left:0;top:0;transform-origin:0 0;
         transform:translate(${view.x}px,${view.y}px) scale(${view.scale})">
-        ${edgesSvg()}${graph.nodes.map(nodeHtml).join("")}
+        ${edgesSvg()}${visibleNodes().map(nodeHtml).join("")}
       </div>
     </div>
     <div style="font-size:11px;opacity:.7">拖空白处平移 · 滚轮缩放 · 拖节点移动 · 「连线→」后点目标节点 · 点连线删除</div>
@@ -266,6 +398,23 @@ function panelHtml(): string {
       <label style="font-size:12px">候选数（出图/视频并发候选）
         <input id="canvas-node-cands" type="number" min="1" max="8" style="width:60px"
           value="${(() => { try { return JSON.parse(sel.config || "{}").candidateCount ?? 1; } catch { return 1; } })()}" /></label>
+      ${(sel.kind === "ai_image" || sel.kind === "ai_video") ? `<label style="font-size:12px">画幅比例
+        <select id="canvas-node-aspect">
+          ${["16:9", "9:16", "1:1", "4:3", "3:4"].map((r) =>
+            `<option value="${r}" ${r === cfgOf(sel).aspectRatio ? "selected" : ""}>${r}</option>`).join("")}
+        </select></label>` : ""}
+      <label style="font-size:12px">验收标准（任务契约）
+        <input id="canvas-node-acceptance" value="${esc(String((cfgOf(sel).contract as Record<string, unknown> | undefined)?.acceptance ?? ""))}" placeholder="如：候选图≥2 且与脚本一致" /></label>
+      <label style="font-size:12px">Token 预算（0=不限）
+        <input id="canvas-node-tokenbudget" type="number" min="0" style="width:90px"
+          value="${Number((cfgOf(sel).contract as Record<string, unknown> | undefined)?.tokenBudget ?? 0)}" /></label>
+      <label class="aos-check"><input type="checkbox" id="canvas-node-autoapprove"
+        ${cfgOf(sel).autoApprove ? "checked" : ""} /> 自动审批安全工具调用（跳过人工确认，默认关）</label>
+      <div class="aos-row">
+        <button class="aos-btn" id="canvas-node-run-one">运行当前节点</button>
+        <button class="aos-btn" id="canvas-node-run-from">从此向后运行</button>
+        <button class="aos-btn" id="canvas-node-redo">重做一版</button>
+      </div>
       ${sel.kind === "subcanvas" ? `<label style="font-size:12px">子画布项目
         <select id="canvas-node-sub">
           <option value="">选择子项目…</option>
@@ -627,7 +776,23 @@ async function runProject(
               { nodeId: node.id, output: item.prompt, candidates: [], cost: 0 });
             return;
           }
-          if (node.kind === "text") {
+          if (node.kind === "group") {
+            await invoke("agentos_canvas_complete_node",
+              { nodeId: node.id, output: "", candidates: [], cost: 0 });
+            return;
+          }
+          if (node.kind === "material_input") {
+            await invoke("agentos_canvas_complete_node",
+              { nodeId: node.id, output: node.prompt, candidates: [], cost: 0 });
+            return;
+          }
+          if (node.kind === "text" && !node.providerId && !providerId) {
+            // 文本输入节点：不调用模型，内容即产物（原版语义）
+            await invoke("agentos_canvas_complete_node",
+              { nodeId: node.id, output: node.prompt, candidates: [], cost: 0 });
+            return;
+          }
+          if (node.kind === "text" || node.kind === "ai_write") {
             const pid = node.providerId || providerId;
             const uid = node.accountUuid || uuid;
             if (!pid || !uid) throw new Error(`节点「${node.title}」未指派已登录账号`);
@@ -669,8 +834,24 @@ async function runProject(
 async function runCanvas(): Promise<void> {
   if (!graph || running) return;
   running = true;
-  const providerId = (document.getElementById("canvas-provider") as HTMLInputElement)?.value.trim() ?? "";
-  const uuid = (document.getElementById("canvas-account") as HTMLInputElement)?.value.trim() ?? "";
+  let providerId = (document.getElementById("canvas-provider") as HTMLInputElement)?.value.trim() ?? "";
+  let uuid = (document.getElementById("canvas-account") as HTMLInputElement)?.value.trim() ?? "";
+  if (!providerId || !uuid) {
+    // 未指派账号：能力池路由（绑池按优先级/负载，未绑池自动选在线账号，Rust 裁决）
+    const snap = await invoke<Snap>("get_manager_state").catch(() => null);
+    const seen = new Map<string, { providerId: string; accountUuid: string; label: string;
+      online: boolean; quotaUsedPercent: number; running: number }>();
+    for (const c of snap?.cueDirectChats ?? []) {
+      const key = `${c.providerId ?? ""}:${c.accountUuid}`;
+      if (!seen.has(key)) seen.set(key, { providerId: c.providerId ?? "",
+        accountUuid: c.accountUuid, label: c.accountUuid, online: true,
+        quotaUsedPercent: -1, running: 0 });
+    }
+    const routed = await invoke<{ providerId: string; accountUuid: string }>(
+      "agentos_canvas_pool_route",
+      { capability: "copy", poolId: "", candidates: [...seen.values()] }).catch(() => null);
+    if (routed) { providerId = routed.providerId; uuid = routed.accountUuid; }
+  }
   try {
     const status = await runProject(graph.project.id, providerId, uuid, 0, new Set());
     message = status === "paused"
@@ -698,12 +879,12 @@ document.addEventListener("click", (ev) => {
     const template = (document.getElementById("canvas-template") as HTMLSelectElement)?.value ?? "blank";
     const budget = Number((document.getElementById("canvas-budget") as HTMLInputElement)?.value ?? 0);
     void invoke<CGraph>("agentos_canvas_create", { title, template, budgetLimit: budget })
-      .then((g) => { graph = g; selectedNode = ""; return refresh(); }).catch(fail);
+      .then((g) => { graph = g; selectedNode = ""; canvasTab = "editor"; return refresh(); }).catch(fail);
   }
   const openId = t.closest<HTMLElement>("[data-canvas-open]")?.dataset.canvasOpen;
   if (openId) {
     void invoke<CGraph>("agentos_canvas_get", { projectId: openId }).then((g) => {
-      graph = g;
+      graph = g; canvasTab = "editor";
       try { view = { ...view, ...JSON.parse(g.project.viewport || "{}") }; } catch { /* keep */ }
       return refresh();
     }).catch(fail);
@@ -777,6 +958,14 @@ document.addEventListener("click", (ev) => {
       let cfg: Record<string, unknown> = {};
       try { cfg = JSON.parse(node.config || "{}"); } catch { cfg = {}; }
       cfg.candidateCount = cands; cfg.group = group;
+      cfg.aspectRatio = (document.getElementById("canvas-node-aspect") as HTMLSelectElement)?.value
+        ?? cfg.aspectRatio ?? "16:9";
+      cfg.autoApprove = (document.getElementById("canvas-node-autoapprove") as HTMLInputElement)?.checked ?? false;
+      const contract = (cfg.contract && typeof cfg.contract === "object")
+        ? cfg.contract as Record<string, unknown> : {};
+      contract.acceptance = (document.getElementById("canvas-node-acceptance") as HTMLInputElement)?.value ?? "";
+      contract.tokenBudget = Number((document.getElementById("canvas-node-tokenbudget") as HTMLInputElement)?.value ?? 0);
+      cfg.contract = contract;
       if (node.kind === "subcanvas") {
         cfg.subProjectId = (document.getElementById("canvas-node-sub") as HTMLSelectElement)?.value ?? "";
       }
@@ -980,5 +1169,91 @@ document.addEventListener("click", (ev) => {
         await navigator.clipboard.writeText(text).catch(() => {});
         message = "产物 Markdown 已复制（带脱敏溯源块）"; paint();
       }).catch((e) => { message = String(e); paint(); });
+  }
+});
+
+// ---- 阶段1：5 页签 / 能力池 / 素材库 / 任务中心事件 ----
+document.addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  const fail = (e: unknown) => { message = String(e); paint(); };
+  const tab = t.closest<HTMLElement>("[data-canvas-tab]")?.dataset.canvasTab;
+  if (tab) { canvasTab = tab as typeof canvasTab; void refresh(); }
+  const newTpl = t.closest<HTMLElement>("[data-canvas-new]")?.dataset.canvasNew;
+  if (newTpl || t.id === "canvas-new-short") {
+    void invoke<CGraph>("agentos_canvas_create",
+      { title: "", template: newTpl ?? "short_film", budgetLimit: 10 })
+      .then((g) => { graph = g; selectedNode = ""; canvasTab = "editor"; return refresh(); })
+      .catch(fail);
+  }
+  if (t.id === "pool-create") {
+    const name = (document.getElementById("pool-name") as HTMLInputElement)?.value.trim();
+    const capability = (document.getElementById("pool-cap") as HTMLSelectElement)?.value ?? "copy";
+    const strategy = (document.getElementById("pool-strategy") as HTMLSelectElement)?.value ?? "priority";
+    if (!name) { message = "先填池名"; paint(); return; }
+    void invoke("agentos_canvas_pool_save",
+      { pool: { id: "", name, capability, strategy, members: [] } })
+      .then(() => { message = `能力池「${name}」已创建`; return refresh(); }).catch(fail);
+  }
+  const poolAdd = t.closest<HTMLElement>("[data-pool-add]")?.dataset.poolAdd;
+  if (poolAdd) {
+    const pool = pools.find((x) => x.id === poolAdd);
+    const providerId = (document.getElementById(`pool-m-provider-${poolAdd}`) as HTMLInputElement)?.value.trim() ?? "";
+    const accountUuid = (document.getElementById(`pool-m-uuid-${poolAdd}`) as HTMLInputElement)?.value.trim() ?? "";
+    const label = (document.getElementById(`pool-m-label-${poolAdd}`) as HTMLInputElement)?.value.trim() ?? "";
+    const priority = Number((document.getElementById(`pool-m-pri-${poolAdd}`) as HTMLInputElement)?.value ?? 1);
+    if (pool && providerId && accountUuid) {
+      void invoke("agentos_canvas_pool_save", { pool: { ...pool,
+        members: [...pool.members, { providerId, accountUuid, label, priority }] } })
+        .then(refresh).catch(fail);
+    } else { message = "加入账号需填 providerId 与账号 uuid"; paint(); }
+  }
+  const poolDel = t.closest<HTMLElement>("[data-pool-del]")?.dataset.poolDel;
+  if (poolDel) void invoke("agentos_canvas_pool_delete", { poolId: poolDel }).then(refresh).catch(fail);
+  const mf = t.closest<HTMLElement>("[data-material-filter]")?.dataset.materialFilter;
+  if (mf) { materialFilter = mf; paint(); }
+  if (t.id === "material-import") {
+    const name = (document.getElementById("material-import-name") as HTMLInputElement)?.value.trim() || "导入素材";
+    const content = (document.getElementById("material-import-content") as HTMLInputElement)?.value.trim() ?? "";
+    const kind = /\.(mp4|mov|webm)(\?|$)/i.test(content) ? "video"
+      : /^https?:/.test(content) ? "image" : "text";
+    void invoke<boolean>("agentos_canvas_material_import",
+      { projectId: graph?.project.id ?? "library", kind, name, content })
+      .then((added) => { message = added ? "素材已导入" : "素材已存在（SHA-256 去重，未重复保存）"; return refresh(); })
+      .catch(fail);
+  }
+  if (t.id === "material-export") {
+    const blob = new Blob([JSON.stringify(materials, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "canvas-materials.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    message = `已导出 ${materials.length} 个素材原件清单（含 SHA-256）`;
+    paint();
+  }
+  const tf = t.closest<HTMLElement>("[data-task-filter]")?.dataset.taskFilter;
+  if (tf) { taskFilter = tf; void refresh(); }
+  if (t.id === "canvas-save-version" && graph) {
+    void invoke<number>("agentos_canvas_save_version", { projectId: graph.project.id })
+      .then((v) => { message = `已保存 v${v}`; return refresh(); }).catch(fail);
+  }
+  if (t.id === "canvas-fit" && graph) {
+    if (graph.nodes.length) {
+      const xs = graph.nodes.map((n) => n.x), ys = graph.nodes.map((n) => n.y);
+      const w = Math.max(...xs) - Math.min(...xs) + 280;
+      const h = Math.max(...ys) - Math.min(...ys) + 220;
+      view.scale = Math.min(1.2, Math.max(0.2, Math.min(1200 / w, 520 / h)));
+      view.x = -Math.min(...xs) * view.scale + 30;
+      view.y = -Math.min(...ys) * view.scale + 30;
+    }
+    paint();
+  }
+  const runMode = t.id === "canvas-node-run-one" ? "one"
+    : t.id === "canvas-node-run-from" ? "from"
+    : t.id === "canvas-node-redo" ? "one" : "";
+  if (runMode && graph && selectedNode && !running) {
+    void invoke<number>("agentos_canvas_reset_node",
+      { nodeId: selectedNode, includeDownstream: runMode === "from" })
+      .then(() => refresh()).then(() => runCanvas()).catch(fail);
   }
 });

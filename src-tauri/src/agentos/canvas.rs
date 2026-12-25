@@ -19,7 +19,10 @@ pub struct CanvasProject {
   pub viewport: String, // JSON {x,y,scale}
   pub created_at_ms: i64,
   pub updated_at_ms: i64,
+  #[serde(default = "default_version")]
+  pub version: i64,
 }
+fn default_version() -> i64 { 1 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,7 +63,7 @@ pub struct CanvasGraph {
   pub edges: Vec<CanvasEdge>,
 }
 
-pub const NODE_KINDS: [&str; 15] = ["text", "ai_image", "ai_video", "export", "confirm", "subcanvas", "condition", "loop", "fanout", "transform", "http", "aggregate", "classify", "extract", "mcp_tool"];
+pub const NODE_KINDS: [&str; 18] = ["text", "material_input", "ai_write", "group", "ai_image", "ai_video", "export", "confirm", "subcanvas", "condition", "loop", "fanout", "transform", "http", "aggregate", "classify", "extract", "mcp_tool"];
 
 /// 模板：(key, [(kind,title,prompt,x,y)], [(from_idx,to_idx)])
 pub fn canvas_templates() -> Vec<(&'static str, Vec<(&'static str, &'static str, &'static str, f64, f64)>, Vec<(usize, usize)>)> {
@@ -69,10 +72,10 @@ pub fn canvas_templates() -> Vec<(&'static str, Vec<(&'static str, &'static str,
     (
       "short_film",
       vec![
-        ("text", "脚本扩写", "把一句话创意扩写成短片脚本：场景、台词、镜头语言。", 0.0, 0.0),
-        ("text", "分镜提示词", "把脚本拆成分镜，为每个镜头写出图提示词。", 280.0, 0.0),
-        ("ai_image", "并发候选出图", "按分镜提示词并发出图，生成多个候选。", 560.0, 0.0),
-        ("confirm", "并排选图确认", "并排比较候选图，选定后继续。", 840.0, 0.0),
+        ("text", "创意设定", "一句话创意：主体、场景、氛围。", 0.0, 0.0),
+        ("ai_write", "分镜脚本扩写", "根据输入创意扩写为电影级视觉画面描述（构图、光影、镜头景别与动作细节，输出中文与英文绘图提示词）。", 280.0, 0.0),
+        ("ai_image", "概念关键帧生图", "参考上游脚本生成高质量画面，并发候选。", 560.0, 0.0),
+        ("confirm", "筛选关键帧", "并排对比候选图并确认采用版本后放行下游。", 840.0, 0.0),
         ("ai_video", "图生视频合成", "用选定图片生成视频片段并合成。", 1120.0, 0.0),
         ("export", "导出成片", "汇总成片与素材，导出。", 1400.0, 0.0),
       ],
@@ -123,13 +126,13 @@ pub fn would_cycle(edges: &[CanvasEdge], from: &str, to: &str) -> bool {
 fn load_project(s: &Store, id: &str) -> Result<CanvasProject, String> {
   s.conn
     .query_row(
-      "SELECT id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms FROM canvas_projects WHERE id=?1",
+      "SELECT id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,COALESCE(version,1) FROM canvas_projects WHERE id=?1",
       params![id],
       |r| {
         Ok(CanvasProject {
           id: r.get(0)?, title: r.get(1)?, template: r.get(2)?,
           budget_limit: r.get(3)?, budget_spent: r.get(4)?, viewport: r.get(5)?,
-          created_at_ms: r.get(6)?, updated_at_ms: r.get(7)?,
+          created_at_ms: r.get(6)?, updated_at_ms: r.get(7)?, version: r.get(8)?,
         })
       },
     )
@@ -186,9 +189,9 @@ pub fn agentos_canvas_create(
       title: if title.trim().is_empty() { "未命名创作".into() } else { title },
       template: template.clone(), budget_limit, budget_spent: 0.0,
       viewport: "{\"x\":0,\"y\":0,\"scale\":1}".into(),
-      created_at_ms: now, updated_at_ms: now,
+      created_at_ms: now, updated_at_ms: now, version: 1,
     };
-    s.conn.execute("INSERT INTO canvas_projects VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    s.conn.execute("INSERT INTO canvas_projects(id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1)",
       params![project.id, project.title, project.template, project.budget_limit,
               project.budget_spent, project.viewport, now, now])
       .map_err(|e| e.to_string())?;
@@ -217,13 +220,13 @@ pub fn agentos_canvas_create(
 pub fn agentos_canvas_list(app: AppHandle) -> Result<Vec<CanvasProject>, String> {
   with_store(&app, |s| {
     let mut stmt = s.conn.prepare(
-      "SELECT id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms FROM canvas_projects ORDER BY updated_at_ms DESC",
+      "SELECT id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,COALESCE(version,1) FROM canvas_projects ORDER BY updated_at_ms DESC",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| {
       Ok(CanvasProject {
         id: r.get(0)?, title: r.get(1)?, template: r.get(2)?,
         budget_limit: r.get(3)?, budget_spent: r.get(4)?, viewport: r.get(5)?,
-        created_at_ms: r.get(6)?, updated_at_ms: r.get(7)?,
+        created_at_ms: r.get(6)?, updated_at_ms: r.get(7)?, version: r.get(8)?,
       })
     }).map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -276,6 +279,7 @@ pub fn agentos_canvas_upsert_node(app: AppHandle, node: CanvasNode) -> Result<Ca
       validate_subcanvas_node(s, &node)?;
     }
     let mut node = node;
+    node.config = normalize_contract(&node.kind, &node.config)?;
     if node.id.is_empty() {
       node.id = uuid::Uuid::new_v4().to_string();
     }
@@ -314,6 +318,12 @@ pub fn agentos_canvas_add_edge(
     if edges.iter().any(|e| e.from_id == from_id && e.to_id == to_id) {
       return Err("连线已存在".into());
     }
+    let nodes = load_nodes(s, &project_id)?;
+    let from_kind = nodes.iter().find(|n| n.id == from_id).map(|n| n.kind.clone())
+      .ok_or("连线源节点不存在")?;
+    let to_kind = nodes.iter().find(|n| n.id == to_id).map(|n| n.kind.clone())
+      .ok_or("连线目标节点不存在")?;
+    validate_ports(&from_kind, &to_kind)?;
     if would_cycle(&edges, &from_id, &to_id) {
       return Err("连线会形成环，画布必须是 DAG".into());
     }
@@ -374,7 +384,7 @@ mod tests {
   #[test]
   fn canvas_project_persistence_roundtrip() {
     let s = Store::open_memory().unwrap();
-    s.conn.execute("INSERT INTO canvas_projects VALUES('p1','短片','short_film',10,0,'{}',1,1)", [])
+    s.conn.execute("INSERT INTO canvas_projects(id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,version) VALUES('p1','短片','short_film',10,0,'{}',1,1,1)", [])
       .unwrap();
     s.conn.execute(
       "INSERT INTO canvas_nodes VALUES('n1','p1','text','脚本','扩写',0,0,'pending','','[]',-1,'','',0,2,0,'{}')",
@@ -544,10 +554,8 @@ pub fn agentos_canvas_complete_node(
     let materials: Vec<String> = if candidates.is_empty() { vec![output] } else { candidates };
     for (i, content) in materials.iter().enumerate() {
       if content.trim().is_empty() { continue; }
-      s.conn.execute("INSERT INTO canvas_materials VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![uuid::Uuid::new_v4().to_string(), project_id, node_id, kind,
-                format!("{title} #{}", i + 1), content, now_ms()])
-        .map_err(|e| e.to_string())?;
+      insert_material(s, &project_id, &node_id, &kind,
+        &format!("{title} #{}", i + 1), content)?;
     }
     Ok(())
   })
@@ -677,7 +685,7 @@ mod run_tests {
   fn canvas_budget_gate() {
     let mut p = CanvasProject { id: "p".into(), title: "t".into(), template: "blank".into(),
       budget_limit: 10.0, budget_spent: 10.0, viewport: "{}".into(),
-      created_at_ms: 0, updated_at_ms: 0 };
+      created_at_ms: 0, updated_at_ms: 0, version: 1 };
     assert!(canvas_budget_exceeded(&p));
     p.budget_limit = 0.0;
     assert!(!canvas_budget_exceeded(&p));
@@ -695,18 +703,20 @@ pub struct CanvasMaterial {
   pub name: String,
   pub content: String,
   pub created_at_ms: i64,
+  #[serde(default)]
+  pub hash: String,
 }
 
 #[tauri::command]
 pub fn agentos_canvas_materials(app: AppHandle, project_id: String) -> Result<Vec<CanvasMaterial>, String> {
   with_store(&app, |s| {
     let mut stmt = s.conn.prepare(
-      "SELECT id,project_id,node_id,kind,name,content,created_at_ms FROM canvas_materials
+      "SELECT id,project_id,node_id,kind,name,content,created_at_ms,COALESCE(hash,'') FROM canvas_materials
        WHERE (?1='' OR project_id=?1) ORDER BY created_at_ms DESC LIMIT 200",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![project_id], |r| {
       Ok(CanvasMaterial { id: r.get(0)?, project_id: r.get(1)?, node_id: r.get(2)?,
-        kind: r.get(3)?, name: r.get(4)?, content: r.get(5)?, created_at_ms: r.get(6)? })
+        kind: r.get(3)?, name: r.get(4)?, content: r.get(5)?, created_at_ms: r.get(6)?, hash: r.get(7)? })
     }).map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
   })
@@ -790,9 +800,9 @@ pub fn agentos_canvas_from_goal(app: AppHandle, goal_id: String) -> Result<Canva
       id: uuid::Uuid::new_v4().to_string(),
       title: format!("目标图：{title}"), template: "from_goal".into(),
       budget_limit, budget_spent, viewport: "{\"x\":40,\"y\":40,\"scale\":0.8}".into(),
-      created_at_ms: now, updated_at_ms: now,
+      created_at_ms: now, updated_at_ms: now, version: 1,
     };
-    s.conn.execute("INSERT INTO canvas_projects VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    s.conn.execute("INSERT INTO canvas_projects(id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1)",
       params![project.id, project.title, project.template, budget_limit, budget_spent,
               project.viewport, now, now]).map_err(|e| e.to_string())?;
     let mut layer_count: HashMap<usize, usize> = HashMap::new();
@@ -844,7 +854,7 @@ mod convert_tests {
   fn canvas_materials_and_convert_schema_present() {
     let s = Store::open_memory().unwrap();
     // 表存在且可写（迁移完整性）
-    s.conn.execute("INSERT INTO canvas_materials VALUES('m1','p','n','ai_image','图','http://x/y.png',1)", [])
+    s.conn.execute("INSERT INTO canvas_materials(id,project_id,node_id,kind,name,content,created_at_ms,hash) VALUES('m1','p','n','ai_image','图','http://x/y.png',1,'')", [])
       .unwrap();
     s.conn.execute("INSERT INTO canvas_runs VALUES('r1','p','done',1,2,'')", []).unwrap();
     let count: i64 = s.conn.query_row("SELECT COUNT(*) FROM canvas_materials", [], |r| r.get(0)).unwrap();
@@ -945,7 +955,7 @@ mod subcanvas_tests {
 
   fn proj(s: &Store, id: &str) {
     s.conn.execute(
-      "INSERT INTO canvas_projects VALUES(?1,?1,'blank',0,0,'{}',1,1)", params![id]).unwrap();
+      "INSERT INTO canvas_projects(id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,version) VALUES(?1,?1,'blank',0,0,'{}',1,1,1)", params![id]).unwrap();
   }
   fn sub_node(s: &Store, id: &str, project: &str, sub: &str) {
     s.conn.execute(
@@ -1227,9 +1237,9 @@ pub fn import_canvas(s: &Store, json_text: &str) -> Result<CanvasGraph, String> 
     template: "imported".into(),
     budget_limit: v["budgetLimit"].as_f64().unwrap_or(0.0),
     budget_spent: 0.0, viewport: "{\"x\":40,\"y\":40,\"scale\":0.8}".into(),
-    created_at_ms: now, updated_at_ms: now,
+    created_at_ms: now, updated_at_ms: now, version: 1,
   };
-  s.conn.execute("INSERT INTO canvas_projects VALUES(?1,?2,?3,?4,0,?5,?6,?6)",
+  s.conn.execute("INSERT INTO canvas_projects(id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,version) VALUES(?1,?2,?3,?4,0,?5,?6,?6,1)",
     params![project.id, project.title, project.template, project.budget_limit,
             project.viewport, now]).map_err(|e| e.to_string())?;
   let ids: HashMap<String, String> = nodes_in.iter()
@@ -1357,9 +1367,9 @@ pub fn group_to_subcanvas(s: &Store, project_id: &str, group: &str)
     title: format!("子画布·{group}"), template: "subgraph".into(),
     budget_limit: 0.0, budget_spent: 0.0,
     viewport: "{\"x\":40,\"y\":40,\"scale\":0.8}".into(),
-    created_at_ms: now, updated_at_ms: now,
+    created_at_ms: now, updated_at_ms: now, version: 1,
   };
-  s.conn.execute("INSERT INTO canvas_projects VALUES(?1,?2,?3,0,0,?4,?5,?5)",
+  s.conn.execute("INSERT INTO canvas_projects(id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,version) VALUES(?1,?2,?3,0,0,?4,?5,?5,1)",
     params![sub.id, sub.title, sub.template, sub.viewport, now])
     .map_err(|e| e.to_string())?;
   let ids: HashMap<String, String> = in_group.iter()
@@ -1426,7 +1436,7 @@ mod subgraph_tests {
   #[test]
   fn group_collapses_to_subcanvas_with_rewired_edges() {
     let s = Store::open_memory().unwrap();
-    s.conn.execute("INSERT INTO canvas_projects VALUES('p','P','t',0,0,'{}',0,0)", [])
+    s.conn.execute("INSERT INTO canvas_projects(id,title,template,budget_limit,budget_spent,viewport,created_at_ms,updated_at_ms,version) VALUES('p','P','t',0,0,'{}',0,0,1)", [])
       .unwrap();
     let mk = |id: &str, group: &str| {
       s.conn.execute(
@@ -1992,5 +2002,410 @@ mod classify_extract_tests {
       CanvasEdge { id: "2".into(), project_id: "p".into(), from_id: "c".into(), to_id: "b".into() },
     ];
     assert_eq!(nodes_to_skip(&nodes, &edges), vec!["b".to_string()]);
+  }
+}
+
+// ---------- 阶段1：原版创作工作台对齐（契约/端口/能力池/素材/任务中心） ----------
+use sha2::{Digest, Sha256};
+
+pub fn material_hash(content: &str) -> String {
+  format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
+/// 素材入库：同项目同 SHA-256 去重，返回是否新插入。
+pub fn insert_material(s: &Store, project_id: &str, node_id: &str, kind: &str,
+                       name: &str, content: &str) -> Result<bool, String> {
+  let hash = material_hash(content);
+  let exists: i64 = s.conn.query_row(
+    "SELECT COUNT(*) FROM canvas_materials WHERE project_id=?1 AND hash=?2",
+    params![project_id, hash], |r| r.get(0)).map_err(|e| e.to_string())?;
+  if exists > 0 { return Ok(false); }
+  s.conn.execute(
+    "INSERT INTO canvas_materials(id,project_id,node_id,kind,name,content,created_at_ms,hash)
+     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    params![uuid::Uuid::new_v4().to_string(), project_id, node_id, kind, name,
+            content, now_ms(), hash]).map_err(|e| e.to_string())?;
+  Ok(true)
+}
+
+/// 节点输出端口类型（原版：文本/文案/图片/选中图/视频）。
+pub fn out_port(kind: &str) -> &'static str {
+  match kind {
+    "text" | "material_input" => "text",
+    "ai_write" => "copy",
+    "ai_image" => "image",
+    "confirm" => "selected_image",
+    "ai_video" => "video",
+    "group" => "none",
+    _ => "any",
+  }
+}
+/// 节点可接受的输入端口类型。
+pub fn in_ports(kind: &str) -> &'static [&'static str] {
+  match kind {
+    "text" | "material_input" | "group" => &[],
+    "ai_write" => &["text", "copy", "any"],
+    "ai_image" => &["text", "copy", "image", "selected_image", "any"],
+    "confirm" => &["image", "any"],
+    "ai_video" => &["selected_image", "image", "text", "copy", "any"],
+    "export" => &["text", "copy", "image", "selected_image", "video", "any"],
+    _ => &["text", "copy", "image", "selected_image", "video", "any"],
+  }
+}
+pub fn validate_ports(from_kind: &str, to_kind: &str) -> Result<(), String> {
+  let out = out_port(from_kind);
+  if out == "none" {
+    return Err("分组框不参与连线执行".into());
+  }
+  if in_ports(to_kind).is_empty() {
+    return Err(format!("「{to_kind}」是输入节点，不能作为连线目标"));
+  }
+  if !in_ports(to_kind).contains(&out) {
+    return Err(format!("端口类型不匹配：{from_kind} 输出 {out}，{to_kind} 不接受"));
+  }
+  Ok(())
+}
+
+/// 节点=任务契约（学习结论）：验收/上下文包/技能集/模型路由/Token 预算/
+/// 证据引用/门禁结果为一等字段；安全默认关（自动审批/自动切号）在 Rust 侧强制。
+pub fn normalize_contract(kind: &str, config: &str) -> Result<String, String> {
+  let mut v: serde_json::Value = if config.trim().is_empty() {
+    serde_json::json!({})
+  } else {
+    serde_json::from_str(config).map_err(|e| format!("节点 config 不是合法 JSON: {e}"))?
+  };
+  if !v.is_object() { return Err("节点 config 必须是 JSON 对象".into()); }
+  let obj = v.as_object_mut().unwrap();
+  let capability = match kind {
+    "ai_image" => "image", "ai_video" => "video",
+    "confirm" => "review", _ => "copy",
+  };
+  obj.entry("contract").or_insert_with(|| serde_json::json!({
+    "acceptance": "", "contextPack": "", "skills": [],
+    "modelRoute": { "capability": capability, "poolId": "", "strategy": "priority" },
+    "tokenBudget": 0, "evidence": [], "gate": { "status": "pending", "note": "" }
+  }));
+  // 安全默认值：未显式设置时默认关；显式 true 保留（用户主动开启）
+  obj.entry("autoApprove").or_insert(serde_json::json!(false));
+  obj.entry("autoSwitchAccount").or_insert(serde_json::json!(false));
+  if kind == "ai_image" || kind == "ai_video" {
+    obj.entry("candidateCount").or_insert(serde_json::json!(2));
+    obj.entry("aspectRatio").or_insert(serde_json::json!("16:9"));
+  }
+  Ok(v.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasPoolMember {
+  pub provider_id: String,
+  pub account_uuid: String,
+  pub label: String,
+  pub priority: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasPool {
+  pub id: String,
+  pub name: String,
+  pub capability: String, // copy|image|video|review
+  pub strategy: String,   // priority|load
+  pub members: Vec<CanvasPoolMember>,
+}
+
+fn load_pools(s: &Store) -> Result<Vec<CanvasPool>, String> {
+  let mut stmt = s.conn.prepare(
+    "SELECT id,name,capability,strategy FROM canvas_pools ORDER BY created_at_ms")
+    .map_err(|e| e.to_string())?;
+  let pools = stmt.query_map([], |r| Ok(CanvasPool {
+    id: r.get(0)?, name: r.get(1)?, capability: r.get(2)?, strategy: r.get(3)?,
+    members: vec![],
+  })).map_err(|e| e.to_string())?
+    .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+  let mut out = vec![];
+  for mut pool in pools {
+    let mut ms = s.conn.prepare(
+      "SELECT provider_id,account_uuid,label,priority FROM canvas_pool_members
+       WHERE pool_id=?1 ORDER BY priority, label").map_err(|e| e.to_string())?;
+    pool.members = ms.query_map(params![pool.id], |r| Ok(CanvasPoolMember {
+      provider_id: r.get(0)?, account_uuid: r.get(1)?, label: r.get(2)?, priority: r.get(3)?,
+    })).map_err(|e| e.to_string())?
+      .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    out.push(pool);
+  }
+  Ok(out)
+}
+
+#[tauri::command]
+pub fn agentos_canvas_pool_list(app: AppHandle) -> Result<Vec<CanvasPool>, String> {
+  with_store(&app, load_pools)
+}
+
+#[tauri::command]
+pub fn agentos_canvas_pool_save(app: AppHandle, pool: CanvasPool) -> Result<CanvasPool, String> {
+  if !["copy", "image", "video", "review"].contains(&pool.capability.as_str()) {
+    return Err("能力池 capability 必须是 copy/image/video/review".into());
+  }
+  with_store(&app, |s| {
+    let id = if pool.id.is_empty() { uuid::Uuid::new_v4().to_string() } else { pool.id.clone() };
+    s.conn.execute(
+      "INSERT INTO canvas_pools(id,name,capability,strategy,created_at_ms) VALUES(?1,?2,?3,?4,?5)
+       ON CONFLICT(id) DO UPDATE SET name=?2,capability=?3,strategy=?4",
+      params![id, pool.name, pool.capability,
+              if pool.strategy == "load" { "load" } else { "priority" }, now_ms()])
+      .map_err(|e| e.to_string())?;
+    s.conn.execute("DELETE FROM canvas_pool_members WHERE pool_id=?1", params![id])
+      .map_err(|e| e.to_string())?;
+    for m in &pool.members {
+      s.conn.execute(
+        "INSERT OR REPLACE INTO canvas_pool_members(pool_id,provider_id,account_uuid,label,priority)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![id, m.provider_id, m.account_uuid, m.label, m.priority])
+        .map_err(|e| e.to_string())?;
+    }
+    load_pools(s)?.into_iter().find(|p| p.id == id).ok_or_else(|| "能力池保存失败".into())
+  })
+}
+
+#[tauri::command]
+pub fn agentos_canvas_pool_delete(app: AppHandle, pool_id: String) -> Result<(), String> {
+  with_store(&app, |s| {
+    s.conn.execute("DELETE FROM canvas_pool_members WHERE pool_id=?1", params![pool_id])
+      .map_err(|e| e.to_string())?;
+    s.conn.execute("DELETE FROM canvas_pools WHERE id=?1", params![pool_id])
+      .map_err(|e| e.to_string())?;
+    Ok(())
+  })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolCandidate {
+  pub provider_id: String,
+  pub account_uuid: String,
+  pub label: String,
+  pub online: bool,
+  pub quota_used_percent: f64, // -1 未知
+  pub running: i64,
+}
+
+/// 能力池路由（Rust 确定性裁决）：绑池按池成员优先级/负载选在线且配额未满者；
+/// 未绑池自动选在线账号（配额占用最低、负载最低）。无可用返回 Err 明示。
+pub fn route_account(pool: Option<&CanvasPool>, candidates: &[PoolCandidate])
+  -> Result<PoolCandidate, String> {
+  let usable = |c: &PoolCandidate| c.online && c.quota_used_percent < 100.0;
+  if let Some(pool) = pool {
+    let mut members: Vec<(&CanvasPoolMember, &PoolCandidate)> = pool.members.iter()
+      .filter_map(|m| candidates.iter()
+        .find(|c| c.provider_id == m.provider_id && c.account_uuid == m.account_uuid)
+        .filter(|c| usable(c)).map(|c| (m, c)))
+      .collect();
+    if pool.strategy == "load" {
+      members.sort_by_key(|(m, c)| (c.running, m.priority));
+    } else {
+      members.sort_by_key(|(m, c)| (m.priority, c.running));
+    }
+    return members.first().map(|(_, c)| (*c).clone())
+      .ok_or_else(|| format!("能力池「{}」无在线且配额未满的账号", pool.name));
+  }
+  let mut online: Vec<&PoolCandidate> = candidates.iter().filter(|c| usable(c)).collect();
+  online.sort_by(|a, b| a.running.cmp(&b.running)
+    .then(a.quota_used_percent.partial_cmp(&b.quota_used_percent)
+      .unwrap_or(std::cmp::Ordering::Equal)));
+  online.first().map(|c| (*c).clone())
+    .ok_or_else(|| "无在线且配额未满的执行账号，请先登录账号".into())
+}
+
+#[tauri::command]
+pub fn agentos_canvas_pool_route(
+  app: AppHandle, capability: String, pool_id: String,
+  candidates: Vec<PoolCandidate>,
+) -> Result<PoolCandidate, String> {
+  with_store(&app, |s| {
+    let pools = load_pools(s)?;
+    let pool = if !pool_id.is_empty() {
+      pools.iter().find(|p| p.id == pool_id)
+    } else {
+      pools.iter().find(|p| p.capability == capability)
+    };
+    route_account(pool, &candidates)
+  })
+}
+
+#[tauri::command]
+pub fn agentos_canvas_material_import(
+  app: AppHandle, project_id: String, kind: String, name: String, content: String,
+) -> Result<bool, String> {
+  if content.trim().is_empty() { return Err("素材内容为空".into()); }
+  with_store(&app, |s| insert_material(s, &project_id, "", &kind, &name, &content))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasTaskItem {
+  pub project_id: String,
+  pub project_title: String,
+  pub node_id: String,
+  pub node_title: String,
+  pub kind: String,
+  pub status: String, // running|awaiting_approval|awaiting_pick|awaiting_verify|download_failed|failed|done
+  pub detail: String,
+  pub updated_at_ms: i64,
+}
+
+/// 任务中心状态映射（原版分类）：节点状态+产物完整性确定性判定。
+pub fn task_status(node: &CanvasNode) -> &'static str {
+  match node.status.as_str() {
+    "running" => "running",
+    "awaiting_confirm" => if node.kind == "confirm" { "awaiting_pick" } else { "awaiting_approval" },
+    "failed" => if node.output.contains("下载") || node.output.contains("链接") {
+      "download_failed"
+    } else { "failed" },
+    "done" => if (node.kind == "ai_image" || node.kind == "ai_video")
+      && node.candidates.is_empty() && node.output.trim().is_empty() {
+      "awaiting_verify"
+    } else { "done" },
+    _ => "running",
+  }
+}
+
+#[tauri::command]
+pub fn agentos_canvas_task_center(
+  app: AppHandle, filter: String,
+) -> Result<Vec<CanvasTaskItem>, String> {
+  with_store(&app, |s| {
+    let mut stmt = s.conn.prepare(
+      "SELECT n.project_id,p.title,n.id,n.title,n.kind,n.status,n.output,p.updated_at_ms
+       FROM canvas_nodes n JOIN canvas_projects p ON p.id=n.project_id
+       WHERE n.status IN ('running','awaiting_confirm','failed','done')
+       ORDER BY p.updated_at_ms DESC LIMIT 300").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| {
+      let node = CanvasNode {
+        id: r.get(2)?, project_id: r.get(0)?, kind: r.get(4)?, title: r.get(3)?,
+        prompt: String::new(), x: 0.0, y: 0.0, status: r.get(5)?, output: r.get(6)?,
+        candidates: vec![], selected: -1, provider_id: String::new(),
+        account_uuid: String::new(), retries: 0, max_retries: 0, cost: 0.0,
+        config: "{}".into(),
+      };
+      Ok((node, r.get::<_, String>(1)?, r.get::<_, i64>(7)?))
+    }).map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    for row in rows {
+      let (node, ptitle, updated) = row.map_err(|e| e.to_string())?;
+      let status = task_status(&node);
+      if !filter.is_empty() && filter != "all" && filter != status { continue; }
+      out.push(CanvasTaskItem {
+        project_id: node.project_id, project_title: ptitle, node_id: node.id,
+        node_title: node.title, kind: node.kind, status: status.into(),
+        detail: node.output.chars().take(160).collect(), updated_at_ms: updated,
+      });
+    }
+    Ok(out)
+  })
+}
+
+/// 保存并递增项目版本号（原版「已保存 v3」）。
+#[tauri::command]
+pub fn agentos_canvas_save_version(app: AppHandle, project_id: String) -> Result<i64, String> {
+  with_store(&app, |s| {
+    s.conn.execute(
+      "UPDATE canvas_projects SET version=COALESCE(version,1)+1, updated_at_ms=?1 WHERE id=?2",
+      params![now_ms(), project_id]).map_err(|e| e.to_string())?;
+    Ok(load_project(s, &project_id)?.version)
+  })
+}
+
+/// 重置单节点（运行当前节点/重做一版）；include_downstream=true 时连下游一起重置（从此向后运行）。
+#[tauri::command]
+pub fn agentos_canvas_reset_node(
+  app: AppHandle, node_id: String, include_downstream: bool,
+) -> Result<i64, String> {
+  with_store(&app, |s| {
+    let (project_id,): (String,) = s.conn.query_row(
+      "SELECT project_id FROM canvas_nodes WHERE id=?1", params![node_id],
+      |r| Ok((r.get(0)?,))).map_err(|e| e.to_string())?;
+    let edges = load_edges(s, &project_id)?;
+    let mut targets = vec![node_id.clone()];
+    if include_downstream {
+      let mut i = 0;
+      while i < targets.len() {
+        let cur = targets[i].clone();
+        for e in edges.iter().filter(|e| e.from_id == cur) {
+          if !targets.contains(&e.to_id) { targets.push(e.to_id.clone()); }
+        }
+        i += 1;
+      }
+    }
+    for id in &targets {
+      s.conn.execute(
+        "UPDATE canvas_nodes SET status='pending', retries=0 WHERE id=?1",
+        params![id]).map_err(|e| e.to_string())?;
+    }
+    touch(s, &project_id)?;
+    Ok(targets.len() as i64)
+  })
+}
+
+#[cfg(test)]
+mod stage1_tests {
+  use super::*;
+
+  #[test]
+  fn ports_and_contract_defaults() {
+    assert!(validate_ports("text", "ai_write").is_ok());
+    assert!(validate_ports("ai_image", "confirm").is_ok());
+    assert!(validate_ports("confirm", "ai_video").is_ok());
+    assert!(validate_ports("ai_video", "ai_write").is_err());
+    assert!(validate_ports("group", "ai_write").is_err());
+    assert!(validate_ports("ai_write", "text").is_err());
+    let cfg: serde_json::Value =
+      serde_json::from_str(&normalize_contract("ai_image", "{}").unwrap()).unwrap();
+    assert_eq!(cfg["autoApprove"], false);
+    assert_eq!(cfg["autoSwitchAccount"], false);
+    assert_eq!(cfg["contract"]["modelRoute"]["capability"], "image");
+    assert_eq!(cfg["aspectRatio"], "16:9");
+    let cfg2: serde_json::Value = serde_json::from_str(
+      &normalize_contract("ai_write", "{\"autoApprove\":true}").unwrap()).unwrap();
+    assert_eq!(cfg2["autoApprove"], true); // 用户显式开启保留
+    assert!(normalize_contract("text", "not-json").is_err());
+  }
+
+  #[test]
+  fn material_dedupe_and_pool_routing() {
+    let s = Store::open_memory().unwrap();
+    assert!(insert_material(&s, "p", "n", "ai_image", "图", "http://x/1.png").unwrap());
+    assert!(!insert_material(&s, "p", "n", "ai_image", "图副本", "http://x/1.png").unwrap());
+    assert_eq!(material_hash("abc").len(), 64);
+    let cand = |uuid: &str, online: bool, quota: f64, running: i64| PoolCandidate {
+      provider_id: "muse".into(), account_uuid: uuid.into(), label: uuid.into(),
+      online, quota_used_percent: quota, running,
+    };
+    let pool = CanvasPool { id: "pool1".into(), name: "生图池".into(),
+      capability: "image".into(), strategy: "priority".into(),
+      members: vec![
+        CanvasPoolMember { provider_id: "muse".into(), account_uuid: "a".into(),
+          label: "a".into(), priority: 1 },
+        CanvasPoolMember { provider_id: "muse".into(), account_uuid: "b".into(),
+          label: "b".into(), priority: 2 },
+      ] };
+    let cands = vec![cand("a", false, 0.0, 0), cand("b", true, 50.0, 1), cand("c", true, 0.0, 0)];
+    assert_eq!(route_account(Some(&pool), &cands).unwrap().account_uuid, "b");
+    assert_eq!(route_account(None, &cands).unwrap().account_uuid, "c");
+    assert!(route_account(None, &[cand("a", true, 100.0, 0)]).is_err());
+  }
+
+  #[test]
+  fn task_status_mapping() {
+    let mk = |kind: &str, status: &str, output: &str| CanvasNode {
+      id: "n".into(), project_id: "p".into(), kind: kind.into(), title: "t".into(),
+      prompt: String::new(), x: 0.0, y: 0.0, status: status.into(),
+      output: output.into(), candidates: vec![], selected: -1,
+      provider_id: String::new(), account_uuid: String::new(), retries: 0,
+      max_retries: 2, cost: 0.0, config: "{}".into(),
+    };
+    assert_eq!(task_status(&mk("confirm", "awaiting_confirm", "")), "awaiting_pick");
+    assert_eq!(task_status(&mk("ai_image", "done", "")), "awaiting_verify");
+    assert_eq!(task_status(&mk("ai_image", "failed", "失败：无链接")), "download_failed");
+    assert_eq!(task_status(&mk("text", "done", "ok")), "done");
   }
 }
