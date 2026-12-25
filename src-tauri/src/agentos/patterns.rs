@@ -150,6 +150,35 @@ pub fn builtin_patterns() -> Vec<PatternTemplate> {
               "终检是否达到交付标准。", &["revise"]),
       ],
     },
+    PatternTemplate {
+      key: "commerce_video".into(), name: "带货视频".into(),
+      description: "选品分析→选品确认→选题策划→带货剧本→剧本确认→分镜设计→关键帧出图→选图确认→图生视频→成片检查→发布文案".into(),
+      version: 1, builtin: true, updated_at_ms: 0,
+      stages: vec![
+        stage("product_analysis", "选品分析", "task", "选品", "商品信息/品类/价格带", "选品分析表", "none",
+              "做选品分析：目标人群与使用场景、核心痛点、卖点排序（功能/价格/信任背书）、竞品对比、价格与佣金/利润空间、风险与合规红线（夸大宣传、功效承诺）。验收：给出推荐/不推荐结论与理由，卖点不超过 3 个且可被画面演示。", &[]),
+        stage("confirm_product", "选品确认", "approval", "用户", "选品分析表", "确认结果", "confirm",
+              "人工确认选品与主卖点后继续；不确认则停在此处调整商品或卖点。", &["product_analysis"]),
+        stage("topic", "选题策划", "task", "策划", "选品结论+主卖点", "选题方案", "none",
+              "策划带货选题：给出 3 个选题角度（痛点型/对比型/场景型），每个含前 3 秒钩子、目标人群、预期完播点，推荐 1 个并说明理由。验收：钩子一句话说清痛点或反差，不用虚假承诺。", &["confirm_product"]),
+        stage("script", "带货剧本", "task", "编剧", "选题方案+卖点", "口播剧本", "none",
+              "写 30-45 秒竖屏带货口播剧本：0-3 秒钩子抓痛点→场景演示卖点→对比/证据→价格锚点→行动号召（点击购物车/评论区）。标注每句时长与画面。验收：总时长可控、卖点有画面演示、行动号召明确、无违规功效词。", &["topic"]),
+        stage("confirm_script", "剧本确认", "approval", "用户", "口播剧本", "确认结果", "confirm",
+              "人工确认剧本（钩子、卖点、价格话术、行动号召）后继续出图。", &["script"]),
+        stage("storyboard", "分镜设计", "task", "视觉", "口播剧本", "分镜表+出图提示词", "none",
+              "把剧本拆成分镜：每镜头景别、主体动作、商品露出方式、字幕要点，并给出中文与英文出图提示词（竖屏 9:16、真实生活场景、商品清晰可辨）。验收：镜头数与剧本句数对应，商品每镜可辨认。", &["confirm_script"]),
+        stage("keyframe", "素材/关键帧出图", "task", "视觉", "分镜表+出图提示词", "候选关键帧图", "none",
+              "按分镜提示词生成关键帧候选图（走生图能力池），每镜头至少 2 张候选，商品外观与卖点演示一致。验收：候选图可并排对比，商品不变形、文字不乱码。", &["storyboard"]),
+        stage("confirm_image", "选图确认", "approval", "用户", "候选关键帧图", "选定关键帧", "confirm",
+              "人工并排选图确认采用版本后，才进入图生视频（避免视频额度浪费在废图上）。", &["keyframe"]),
+        stage("video", "图生视频", "task", "视频", "选定关键帧+分镜表", "带货视频片段", "none",
+              "用选定关键帧图生视频（走视频能力池）：镜头运动与口播节奏匹配，商品始终清晰，竖屏 9:16。验收：片段时长覆盖剧本、画面无明显变形、商品露出达标。", &["confirm_image"]),
+        stage("final_check", "成片检查", "verify", "审核", "视频片段+剧本", "成片检查表", "review",
+              "成片检查：钩子是否在前 3 秒、卖点演示是否清楚、字幕/口播是否对齐、价格与行动号召是否出现、有无违规词与夸大承诺。逐项给通过/不通过/未验证。", &["video"]),
+        stage("publish_copy", "发布文案", "task", "策划", "成片检查表+卖点", "发布文案包", "none",
+              "写发布文案包：标题（痛点+卖点）、正文卖点清单、话题标签、评论区置顶话术、购物车挂载提醒。验收：标题不夸大、标签与品类相关、行动号召与视频一致。", &["final_check"]),
+      ],
+    },
   ];
   let names: std::collections::HashMap<&str, (&str, &str)> = [
     ("peer", ("PEER", "计划→执行→表达→评审")),
@@ -212,6 +241,25 @@ pub fn builtin_presets() -> Vec<TeamPreset> {
       ],
     },
     TeamPreset {
+      key: "commerce_team".into(), name: "带货团队".into(),
+      description: "带货视频场景：选品、策划、编剧、视觉、视频、审核".into(),
+      version: 1, builtin: true,
+      roles: vec![
+        TeamRole { role: "选品".into(), pool_capability: "文案".into(),
+          skills: vec!["选品分析".into()], duty: "选品分析与卖点排序".into() },
+        TeamRole { role: "策划".into(), pool_capability: "文案".into(),
+          skills: vec!["爆款选题".into()], duty: "选题策划与发布文案".into() },
+        TeamRole { role: "编剧".into(), pool_capability: "文案".into(),
+          skills: vec!["带货剧本".into()], duty: "钩子+演示+行动号召口播剧本".into() },
+        TeamRole { role: "视觉".into(), pool_capability: "生图".into(),
+          skills: vec!["视频提示词".into()], duty: "分镜设计与关键帧出图".into() },
+        TeamRole { role: "视频".into(), pool_capability: "视频".into(),
+          skills: vec!["视频提示词".into()], duty: "图生视频与成片合成".into() },
+        TeamRole { role: "审核".into(), pool_capability: "视觉审阅".into(),
+          skills: vec![], duty: "选图审阅与成片合规检查".into() },
+      ],
+    },
+    TeamPreset {
       key: "dev_team".into(), name: "开发团队".into(),
       description: "软件交付：需求、设计、实现、评审".into(),
       version: 1, builtin: true,
@@ -245,7 +293,41 @@ fn seed(s: &Store) -> Result<(), String> {
               serde_json::to_string(&p.roles).unwrap(), now],
     ).map_err(|e| e.to_string())?;
   }
+
+  for (name, desc, body) in builtin_commerce_skills() {
+    s.conn.execute(
+      "INSERT OR IGNORE INTO skills
+       (id,name,description,body,version,enabled,created_at_ms,updated_at_ms)
+       VALUES(?1,?2,?3,?4,1,1,?5,?5)",
+      params![format!("builtin:{name}"), name, desc, body, now],
+    ).map_err(|e| e.to_string())?;
+  }
+  // 带货技能包 Collection（只收录已预置技能，幂等）
+  let cid = "builtin:commerce-skills";
+  s.conn.execute(
+    "INSERT OR IGNORE INTO skill_collections VALUES(?1,?2,?3,?4,?4)",
+    params![cid, "带货视频技能包", "选品/选题/剧本/视频提示词", now],
+  ).map_err(|e| e.to_string())?;
+  for (name, _, _) in builtin_commerce_skills() {
+    s.conn.execute(
+      "INSERT OR IGNORE INTO skill_collection_items VALUES(?1,?2)",
+      params![cid, name]).map_err(|e| e.to_string())?;
+  }
   Ok(())
+}
+
+/// 带货预置技能（简洁可用，种子写入 skills 表，INSERT OR IGNORE 不覆盖用户改动）。
+pub fn builtin_commerce_skills() -> Vec<(&'static str, &'static str, &'static str)> {
+  vec![
+    ("选品分析", "带货选品：人群/痛点/卖点排序/竞品/利润与合规",
+     "选品分析框架：1)目标人群与高频场景；2)核心痛点（一句话）；3)卖点排序只留 3 个且能被画面演示；4)竞品价格与差异；5)价格锚点、佣金与利润空间；6)合规红线：不夸大功效、不虚假承诺。输出推荐/不推荐结论+理由。"),
+    ("爆款选题", "带货选题：痛点/对比/场景三角度与前3秒钩子",
+     "选题方法：给痛点型、对比型、场景型 3 个角度；每个写前 3 秒钩子（痛点或反差一句话）、目标人群、完播悬念点；推荐 1 个并说明。钩子禁止虚假承诺与绝对化用语。"),
+    ("带货剧本", "30-45秒竖屏口播：钩子→演示→证据→价格→行动号召",
+     "剧本结构（30-45 秒竖屏）：0-3 秒钩子抓痛点；3-20 秒场景演示主卖点；20-30 秒对比或证据；30-38 秒价格锚点；最后行动号召（点购物车/评论区）。每句标时长与画面，卖点必须有画面演示。"),
+    ("视频提示词", "关键帧出图与图生视频提示词：竖屏/商品清晰/镜头运动",
+     "提示词要点：竖屏 9:16、真实生活场景、商品主体清晰可辨且不变形、人物动作与口播对应；出图给中英文提示词，图生视频写明镜头运动（推/拉/跟随）与时长；避免画面文字乱码，字幕后期加。"),
+  ]
 }
 
 // ---------- 校验（纯逻辑） ----------
@@ -411,6 +493,19 @@ pub fn agentos_pattern_delete(
   })
 }
 
+/// 模板阶段展开为任务图节点（纯逻辑，可测）：角色/输入输出/确认门写入契约段。
+pub fn pattern_to_nodes(t: &PatternTemplate) -> Vec<TemplateNode> {
+  t.stages.iter().map(|st| TemplateNode {
+    key: st.key.clone(),
+    title: st.title.clone(),
+    kind: st.kind.clone(),
+    prompt: format!(
+      "{}\n\n[任务契约] 角色槽位：{}；输入：{}；输出：{}；确认门：{}",
+      st.prompt, st.role, st.input_type, st.output_type, st.gate),
+    depends_on: st.depends_on.clone(),
+  }).collect()
+}
+
 /// 从模板一键建目标：阶段展开为任务图（复用既有创建路径），
 /// 角色槽位/输入输出/确认门写入节点 prompt 契约段。
 #[tauri::command]
@@ -421,15 +516,7 @@ pub fn agentos_pattern_create_goal(
   with_store(&app, |s| {
     let t = load_template(s, &key)?;
     validate_stages(&t.stages)?;
-    let nodes: Vec<TemplateNode> = t.stages.iter().map(|st| TemplateNode {
-      key: st.key.clone(),
-      title: st.title.clone(),
-      kind: st.kind.clone(),
-      prompt: format!(
-        "{}\n\n[任务契约] 角色槽位：{}；输入：{}；输出：{}；确认门：{}",
-        st.prompt, st.role, st.input_type, st.output_type, st.gate),
-      depends_on: st.depends_on.clone(),
-    }).collect();
+    let nodes = pattern_to_nodes(&t);
     create_goal_in_store(s, title, input, key, budget_limit, &nodes)
   })
 }
@@ -792,12 +879,50 @@ mod pattern_tests {
     for p in &pats {
       validate_stages(&p.stages).unwrap();
     }
-    for k in ["research", "review_flow", "peer", "doe", "ppt"] {
+    for k in ["research", "review_flow", "commerce_video", "peer", "doe", "ppt"] {
       assert!(pats.iter().any(|p| p.key == k), "缺预置模板 {k}");
     }
     let research = pats.iter().find(|p| p.key == "research").unwrap();
     assert!(research.stages.iter()
       .any(|s| s.gate == "confirm" && s.kind == "approval"));
+  }
+
+
+  #[test]
+  fn commerce_video_pattern_gates_roles_and_goal_expansion() {
+    let pats = builtin_patterns();
+    let t = pats.iter().find(|p| p.key == "commerce_video").unwrap();
+    validate_stages(&t.stages).unwrap();
+    assert_eq!(t.stages.len(), 11);
+    let gates: Vec<&str> = t.stages.iter()
+      .filter(|s| s.kind == "approval").map(|s| s.title.as_str()).collect();
+    assert_eq!(gates, ["选品确认", "剧本确认", "选图确认"]);
+    assert!(t.stages.iter().all(|s| s.gate != "confirm" || s.kind == "approval"));
+    for role in ["选品", "策划", "编剧", "视觉", "视频", "审核"] {
+      assert!(t.stages.iter().any(|s| s.role == role), "缺角色 {role}");
+    }
+    // 一键创建目标展开：节点数=阶段数，依赖与契约段齐全
+    let nodes = pattern_to_nodes(t);
+    assert_eq!(nodes.len(), 11);
+    assert!(nodes.iter().all(|n| n.prompt.contains("[任务契约]")));
+    let store = Store::open_memory().unwrap();
+    ensure_tables(&store).unwrap();
+    let goal = create_goal_in_store(&store, "带货测试".into(),
+      "某商品".into(), t.key.clone(), 20.0, &nodes).unwrap();
+    let count: i64 = store.conn.query_row(
+      "SELECT COUNT(*) FROM task_nodes WHERE goal_id=?1",
+      params![goal.id], |r| r.get(0)).unwrap();
+    assert_eq!(count, 11);
+    // 预置技能种子幂等：重复 ensure 不重复、不覆盖
+    ensure_tables(&store).unwrap();
+    let skills: i64 = store.conn.query_row(
+      "SELECT COUNT(*) FROM skills WHERE id LIKE 'builtin:%'",
+      [], |r| r.get(0)).unwrap();
+    assert_eq!(skills, 4);
+    let items: i64 = store.conn.query_row(
+      "SELECT COUNT(*) FROM skill_collection_items WHERE collection_id='builtin:commerce-skills'",
+      [], |r| r.get(0)).unwrap();
+    assert_eq!(items, 4);
   }
 
   #[test]
@@ -821,7 +946,7 @@ mod pattern_tests {
   #[test]
   fn builtin_presets_have_roles_and_pool_capabilities() {
     let presets = builtin_presets();
-    assert_eq!(presets.len(), 3);
+    assert_eq!(presets.len(), 4);
     for p in &presets {
       assert!(!p.roles.is_empty());
       for r in &p.roles {

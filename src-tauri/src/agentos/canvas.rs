@@ -82,6 +82,19 @@ pub fn canvas_templates() -> Vec<(&'static str, Vec<(&'static str, &'static str,
       vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)],
     ),
     (
+      "commerce_video",
+      vec![
+        ("text", "商品信息输入", "填写商品：名称、价格、规格、目标人群、主卖点（最多 3 个）、不能说的话（合规红线）。", 0.0, 0.0),
+        ("ai_write", "选品卖点提炼", "基于商品信息做选品卖点提炼：核心痛点、卖点排序（只留 3 个且可画面演示）、竞品对比、价格锚点与合规红线。文案能力池路由。", 280.0, 0.0),
+        ("ai_write", "选题/带货剧本", "策划选题并写 30-45 秒竖屏带货剧本：0-3 秒钩子抓痛点→场景演示卖点→对比/证据→价格锚点→行动号召（点购物车）。标注每句时长、画面与分镜出图提示词。文案能力池路由。", 560.0, 0.0),
+        ("ai_image", "关键帧出图", "按剧本分镜生成竖屏 9:16 关键帧候选图：真实生活场景、商品清晰可辨不变形、卖点演示动作明确。生图能力池路由，每镜头多候选。", 840.0, 0.0),
+        ("confirm", "选图确认", "并排对比候选关键帧，人工选定采用版本后才放行图生视频，避免浪费视频额度。", 1120.0, 0.0),
+        ("ai_video", "图生视频", "用选定关键帧图生竖屏带货视频：镜头运动匹配口播节奏、商品始终清晰、钩子在前 3 秒。视频能力池路由。", 1400.0, 0.0),
+        ("export", "导出成品", "导出带货成片，并附发布文案要点：标题（痛点+卖点）、话题标签、行动号召与购物车挂载提醒。", 1680.0, 0.0),
+      ],
+      vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)],
+    ),
+    (
       "vertical_30s",
       vec![
         ("text", "30s 竖屏脚本", "写 30 秒竖屏（9:16）多镜头脚本，标注每镜头时长。", 0.0, 0.0),
@@ -198,9 +211,20 @@ pub fn agentos_canvas_create(
     if let Some((_, tnodes, tedges)) = canvas_templates().into_iter().find(|(k, _, _)| *k == template) {
       let ids: Vec<String> = tnodes.iter().map(|_| uuid::Uuid::new_v4().to_string()).collect();
       for (i, (kind, t, prompt, x, y)) in tnodes.iter().enumerate() {
+        // 节点契约默认（能力池路由文案/生图/视频、自动审批默认关）；
+        // 带货/竖屏模板出图与视频默认 9:16、候选 4 张。
+        let mut config = normalize_contract(kind, "{}")?;
+        if matches!(template.as_str(), "commerce_video" | "vertical_30s")
+          && matches!(*kind, "ai_image" | "ai_video") {
+          let mut v: serde_json::Value =
+            serde_json::from_str(&config).unwrap_or_default();
+          v["aspectRatio"] = serde_json::json!("9:16");
+          v["candidateCount"] = serde_json::json!(4);
+          config = v.to_string();
+        }
         s.conn.execute(
-          "INSERT INTO canvas_nodes VALUES(?1,?2,?3,?4,?5,?6,?7,'pending','','[]',-1,'','',0,2,0,'{}')",
-          params![ids[i], project.id, kind, t, prompt, x, y]).map_err(|e| e.to_string())?;
+          "INSERT INTO canvas_nodes VALUES(?1,?2,?3,?4,?5,?6,?7,'pending','','[]',-1,'','',0,2,0,?8)",
+          params![ids[i], project.id, kind, t, prompt, x, y, config]).map_err(|e| e.to_string())?;
       }
       for (a, b) in tedges {
         s.conn.execute("INSERT INTO canvas_edges VALUES(?1,?2,?3,?4)",
@@ -377,6 +401,41 @@ mod tests {
       }
       for (kind, _, _, _, _) in &nodes {
         assert!(NODE_KINDS.contains(kind), "{key} bad kind {kind}");
+      }
+    }
+  }
+
+
+  #[test]
+  fn commerce_video_canvas_chain_ports_and_contract() {
+    let (key, nodes, edges) = canvas_templates().into_iter()
+      .find(|(k, _, _)| *k == "commerce_video").unwrap();
+    assert_eq!(key, "commerce_video");
+    let kinds: Vec<&str> = nodes.iter().map(|n| n.0).collect();
+    assert_eq!(kinds, ["text", "ai_write", "ai_write", "ai_image",
+                        "confirm", "ai_video", "export"]);
+    assert_eq!(edges.len(), 6);
+    for (a, b) in &edges {
+      validate_ports(nodes[*a].0, nodes[*b].0).unwrap();
+    }
+    // 提示词预填带货要素
+    let all: String = nodes.iter().map(|n| n.2).collect::<Vec<_>>().join(" ");
+    for kw in ["卖点", "钩子", "痛点", "行动号召", "能力池"] {
+      assert!(all.contains(kw), "带货模板缺 {kw}");
+    }
+    // 契约能力路由：文案/生图/视频，自动审批默认关
+    for (kind, cap) in [("ai_write", "copy"), ("ai_image", "image"),
+                        ("ai_video", "video")] {
+      let cfg: serde_json::Value =
+        serde_json::from_str(&normalize_contract(kind, "{}").unwrap()).unwrap();
+      assert_eq!(cfg["contract"]["modelRoute"]["capability"], cap);
+      assert_eq!(cfg["autoApprove"], false);
+    }
+    // 全部模板连线端口合法
+    for (k, ns, es) in canvas_templates() {
+      for (a, b) in &es {
+        validate_ports(ns[*a].0, ns[*b].0)
+          .unwrap_or_else(|e| panic!("{k} 端口不合法: {e}"));
       }
     }
   }

@@ -215,7 +215,9 @@ function appsHtml(): string {
         <div class="aos-meta">节点 DAG 编排脚本扩写、并发候选出图、并排选图确认与图生视频合成，SQLite 持久化与断点恢复。</div>
         <div class="aos-row"><button class="aos-btn primary" data-canvas-new="blank">＋ 新建空白画布</button>
         <button class="aos-btn" data-canvas-new="short_film">＋ 短片模板</button>
-        <button class="aos-btn" data-canvas-new="vertical_30s">＋ 30s 竖屏多镜头模板</button></div></div>
+        <button class="aos-btn" data-canvas-new="vertical_30s">＋ 30s 竖屏多镜头模板</button>
+        <button class="aos-btn primary" data-canvas-new="commerce_video">＋ 带货视频模板</button></div>
+        <div class="aos-meta">带货视频：商品信息→卖点提炼→选题剧本→关键帧出图→选图确认→图生视频→导出成品（能力池路由文案/生图/视频）</div></div>
       <div class="aos-item"><strong>多屏协同工作台</strong>
         <div class="aos-meta">同屏并行操作多个 AI Agent、群聊与账号，适合实时对话与对比测试（见左侧「多屏工作台」）。</div></div>
     </div>
@@ -312,6 +314,7 @@ function panelHtml(): string {
       <select class="aos-select" style="width:auto" id="canvas-template">
         <option value="short_film">短片模板</option>
         <option value="vertical_30s">30s 竖屏多镜头模板</option>
+        <option value="commerce_video">带货视频模板</option>
         <option value="blank">空白画布</option>
       </select>
       <input class="aos-input" id="canvas-budget" type="number" value="10" min="0" style="width:80px" title="预算上限" />
