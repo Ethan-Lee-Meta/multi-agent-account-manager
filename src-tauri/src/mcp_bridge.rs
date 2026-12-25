@@ -1410,7 +1410,7 @@ async fn execute_diehao_mcp_tool(
         .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
         .unwrap_or_default();
       let snap_after = mgr
-        .send_direct_message(app, &pid, &acc.uuid, prompt, attachments)
+        .send_direct_message(app, &pid, &acc.uuid, prompt, attachments, None)
         .await?;
       let assistant_msg_id = snap_after
         .cue_direct_chats

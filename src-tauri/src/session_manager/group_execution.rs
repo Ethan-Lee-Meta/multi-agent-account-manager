@@ -405,6 +405,7 @@ impl SessionManager {
           false,
           bound_thread_url.as_deref(),
           true,
+          0,
           Some(prog_tx.clone()),
           Some(&checkpoint),
         ))

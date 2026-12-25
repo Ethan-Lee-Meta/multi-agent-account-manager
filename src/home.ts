@@ -1,6 +1,6 @@
 // AgentOS「总控」首页（阶段 0：首页 A + 研究报告闭环）。
 // 左侧导航 + 总控/Hub/审批/运行记录/设置子视图；项目/目标/技能模式/知识库
-// 跳转到既有 agentos tab，账号跳转到 chats tab（经 agentos-nav 自定义事件通知 main.ts）。
+// 项目/目标/技能/知识库/自动化为 agentos 独立视图，账号→chats（经 agentos-nav 事件通知 main.ts）。
 import { invoke } from "@tauri-apps/api/core";
 import { dispatchGoal } from "./agentos";
 
@@ -167,7 +167,7 @@ export function renderHomeTab(): string {
 
 // ---- 常驻左侧导航（Mary 实测反馈：点击跳转后导航不能消失） ----
 // main.ts 在 home/agentos/canvas/chats 各视图都渲染 renderAgentosNav(activeKey)，
-// 点击经 agentos-nav 事件通知 main.ts 切 tab（可带 anchor 定位 agentos 页内卡片）。
+// 点击经 agentos-nav 事件通知 main.ts 切 tab/独立视图（不滚动定位）。
 export type AgentosNavKey =
   | "home" | "projects" | "goals" | "hub" | "accounts" | "skills"
   | "kb" | "approvals" | "runs" | "settings" | "canvas" | "automation";
@@ -441,6 +441,10 @@ function settingsHtml(): string {
       <span class="aos-meta">开启后研究报告在验收前加金鱼审查节点（只读报告挑引用/逻辑缺口）；默认关。</span></span></label>
     <button class="aos-btn primary" id="gov-save" type="button">保存调度治理设置</button>`
     : `<div class="aos-empty">调度治理设置加载中…</div>`}
+  </section>
+  <section class="aos-card"><h3>设置 · 治理与高级</h3>
+    <div class="aos-meta">护栏、审计、评测、政策等高级卡片单独成页，不混在项目/目标页里。</div>
+    <button class="aos-btn" data-home-nav="tab:agentos:governance" type="button">打开治理与高级</button>
   </section>`;
 }
 
@@ -680,15 +684,13 @@ document.addEventListener("click", (ev) => {
   if (toggle) { setNavHidden(toggle === "hide"); return; }
   const navKey = t.closest<HTMLElement>("[data-agentos-nav]")?.dataset.agentosNav as AgentosNavKey | undefined;
   if (navKey) {
-    const go = (tab: string, anchor?: string) =>
-      window.dispatchEvent(new CustomEvent("agentos-nav", { detail: { tab, anchor, key: navKey } }));
+    const go = (tab: string, panelView?: string) =>
+      window.dispatchEvent(new CustomEvent("agentos-nav", { detail: { tab, panelView, key: navKey } }));
     if (navKey === "accounts") go("chats");
     else if (navKey === "canvas") go("canvas");
-    else if (navKey === "projects") go("agentos", "projects");
-    else if (navKey === "goals") go("agentos", "goals");
-    else if (navKey === "skills") go("agentos", "skills");
-    else if (navKey === "kb") go("agentos", "kb");
-    else if (navKey === "automation") go("agentos", "automation");
+    // 独立视图：右侧只显示对应内容页，不滚动定位长页锚点
+    else if (navKey === "projects" || navKey === "goals" || navKey === "skills"
+      || navKey === "kb" || navKey === "automation") go("agentos", navKey);
     else {
       view = navKey === "home" ? "home" : navKey;
       actionError = "";
@@ -703,7 +705,11 @@ document.addEventListener("click", (ev) => {
   const nav = t.closest<HTMLElement>("[data-home-nav]")?.dataset.homeNav;
   if (nav) {
     if (nav.startsWith("tab:")) {
-      window.dispatchEvent(new CustomEvent("agentos-nav", { detail: { tab: nav.slice(4) } }));
+      const rest = nav.slice(4);
+      const [tab, panelView] = rest.split(":");
+      window.dispatchEvent(new CustomEvent("agentos-nav",
+        { detail: { tab, panelView: panelView ?? (tab === "agentos" ? "goals" : undefined),
+          key: panelView === "governance" ? "settings" : undefined } }));
     } else if (nav.startsWith("view:")) {
       view = nav.slice(5) as View;
       actionError = "";

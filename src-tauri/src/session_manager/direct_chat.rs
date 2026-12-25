@@ -1771,7 +1771,7 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
   ) -> Result<ManagerSnapshot, String> {
-    self.send_direct_message(app, "cue", raw_uuid, raw_content, None).await
+    self.send_direct_message(app, "cue", raw_uuid, raw_content, None, None).await
   }
 
   pub async fn send_direct_message(
@@ -1781,6 +1781,7 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+    xiaodou_think_mode: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_cue()
@@ -1810,6 +1811,17 @@ impl SessionManager {
     if content.is_empty() && atts.is_empty() {
       return Err("请输入要发送的消息内容".to_string());
     }
+    // 小豆轻量协议无可靠图片上传:明确阻止,禁止静默丢弃(文档抽文本不受影响)
+    if provider_id.is_xiaodou() && atts.iter().any(|a| {
+      a.mime_type.to_ascii_lowercase().starts_with("image/")
+        || [".png",".jpg",".jpeg",".gif",".webp",".bmp",".heic",".heif"]
+          .iter().any(|e| a.name.to_ascii_lowercase().ends_with(e))
+    }) {
+      return Err("小豆轻量模式暂不支持图片附件，请切换网页模式发送".to_string());
+    }
+    let xiaodou_need_deep_think = if provider_id.is_xiaodou() {
+      crate::protocol_xiaodou::xiaodou_think_mode_value(xiaodou_think_mode.as_deref())
+    } else { 0 };
 
     let key = AccountKey {
       provider_id: provider_id.clone(),
@@ -1956,6 +1968,8 @@ impl SessionManager {
         error: None,
         stage_label: Some(if remote_target_dev.is_some() {
           "已发送至远程电脑执行…".to_string()
+        } else if xiaodou_need_deep_think > 0 {
+          "思考中…".to_string() // 服务端不下发思考正文,只显示状态
         } else {
           "思考中…".to_string()
         }),
@@ -2173,6 +2187,7 @@ impl SessionManager {
         Some(user_msg_id),
         assistant_msg_id,
         true,
+        xiaodou_need_deep_think,
       );
     }
 
@@ -2211,6 +2226,7 @@ impl SessionManager {
       user_msg_id,
       assistant_msg_id,
       allow_read_followup,
+      0,
     );
   }
 
@@ -2598,6 +2614,7 @@ impl SessionManager {
     user_msg_id: Option<String>,
     assistant_msg_id: String,
     allow_read_followup: bool,
+    xiaodou_need_deep_think: i64,
   ) {
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     {
@@ -3253,6 +3270,7 @@ impl SessionManager {
               clear_ctx,
               bound_thread_url.as_deref(),
               false,
+              xiaodou_need_deep_think,
               Some(prog_tx.clone()),
               None,
             )
@@ -4012,6 +4030,7 @@ impl SessionManager {
         Some(retry_user_id),
         msg_id.to_string(),
         true,
+        0,
       );
     }
     Ok(snap)

@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
-import { renderAgentosTab } from "./agentos";
+import { renderAgentosTab, setAgentosPanelView, type AgentosPanelView } from "./agentos";
 import { renderCanvasTab } from "./canvas";
 import { renderHomeTab, renderAgentosNav, type AgentosNavKey } from "./home";
 
@@ -1906,6 +1906,7 @@ let cueTokenDraft = "";
 let cueStageError = "";
 let cueShowTokenPaste = false;
 let cueDirectSending = false;
+let xiaodouThinkMode: "fast" | "think" | "expert" = "fast";
 let dotCallbackDraft = "";
 let dotShowManualPaste = false;
 let geminiCookieDraft = "";
@@ -3509,15 +3510,16 @@ function changeDesktopTab(next: DesktopTab): void {
   }
 }
 
-// AgentOS 常驻左导航（home.ts 发出）：项目/目标/技能模式/知识库→agentos 页内锚点，
-// 账号→chats，创作工作台→canvas，总控/Hub/审批/运行记录/设置→home 子视图。
-// 导航列在各视图都渲染（见 renderDesktop 主布局），点击不消失，可主动隐藏。
+// AgentOS 常驻左导航（home.ts 发出）：项目/目标/技能模式/知识库/自动化→agentos
+// 独立视图（只显示对应内容，不滚动定位），账号→chats，创作工作台→canvas，
+// 总控/Hub/审批/运行记录/设置→home 子视图。导航常驻、可主动隐藏。
 let agentosNavActive: AgentosNavKey = "home";
 window.addEventListener("agentos-nav", (ev) => {
-  const detail = (ev as CustomEvent<{ tab?: string; anchor?: string; key?: AgentosNavKey }>).detail ?? {};
+  const detail = (ev as CustomEvent<{ tab?: string; panelView?: AgentosPanelView; key?: AgentosNavKey }>).detail ?? {};
   const next = detail.tab ?? "";
   if (next !== "agentos" && next !== "chats" && next !== "home" && next !== "canvas") return;
   if (detail.key) agentosNavActive = detail.key;
+  if (next === "agentos") setAgentosPanelView(detail.panelView ?? "goals");
   trackFeature(`tab.${next}`);
   changeDesktopTab(next);
   desktopRailAiPage = 0;
@@ -3526,17 +3528,6 @@ window.addEventListener("agentos-nav", (ev) => {
   syncDesktopOverlayActive();
   rerenderPreservingScroll();
   syncDesktopLeftPaneWidthToBackend(true);
-  if (detail.anchor) {
-    const anchor = detail.anchor;
-    // agentos 面板异步 refresh 后重绘，锚点可能稍后才出现：多次尝试定位
-    let tries = 0;
-    const locate = () => {
-      const el = document.querySelector(`[data-aos-anchor="${anchor}"]`);
-      if (el) { el.scrollIntoView({ block: "start", behavior: "smooth" }); return; }
-      if (++tries < 10) setTimeout(locate, 300);
-    };
-    setTimeout(locate, 60);
-  }
 });
 window.addEventListener("agentos-nav-rerender", () => {
   lastSyncedDesktopLayoutKey = "";
@@ -6978,6 +6969,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
               <span class="wx-chat-sub-ops">
+                ${acc.providerId === "xiaodou" && !isMobilePlatform(state.platform) ? `<button class="wx-pin-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${lightweight ? "1" : "0"}" title="${lightweight ? t("当前轻量模式，点击切换网页隔离模式") : t("当前网页隔离模式，点击切换轻量模式")}" type="button">${lightweight ? t("切网页") : t("切轻量")}</button>` : ""}
                 <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
                 <button class="wx-chat-del-btn ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
               </span>
@@ -7835,7 +7827,7 @@ function renderDesktopDetailDrawer(
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
           ${accountEmail ? `<div class="wx-drawer-kv"><span>${tHtml("账号邮箱")}</span><strong title="${escapeHtml(accountEmail)}">${escapeHtml(accountEmail)}</strong></div>` : ""}
-          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
+          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量模式（可选）") : t("网页隔离模式（完整豆包）")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
         </div>
@@ -16054,6 +16046,7 @@ type DirectShellConfig = {
   emptyDesc: string;
   isModal: boolean;
   canSwitchWebView: boolean;
+  composerExtraHtml?: string;
   logoutBtnHtml?: string;
 };
 
@@ -16725,6 +16718,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
+        ${cfg.composerExtraHtml ?? ""}
         <div class="group-input-row">
           <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
@@ -17060,6 +17054,11 @@ function renderNativeDirectStageCard(
       quotaPillHtml,
       limitBannerHtml,
       cueAgentBarHtml,
+      composerExtraHtml: isXiaodou
+        ? `<div class="wx-mode-seg" role="group" aria-label="${tHtml("小豆思考模式")}">
+            ${(["fast","think","expert"] as const).map((m) => `<button class="wx-mode-opt ${xiaodouThinkMode === m ? "active" : ""}" data-xiaodou-think-mode="${m}" type="button" title="${m === "expert" ? tHtml("专家模式消耗额度") : m === "think" ? tHtml("深度思考") : tHtml("快速回复")}">${m === "fast" ? tHtml("快速") : m === "think" ? tHtml("思考") : tHtml("专家·消耗额度")}</button>`).join("")}
+          </div>`
+        : "",
       extraHeaderActionsHtml: extraActions,
       drawerHtml:
         isCue && cueShowTokenPaste
@@ -20627,7 +20626,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       trackFeature(`tab.${next}`);
       changeDesktopTab(next);
       if (next === "home") agentosNavActive = "home";
-      else if (next === "agentos") agentosNavActive = "goals";
+      else if (next === "agentos") { agentosNavActive = "goals"; setAgentosPanelView("goals"); }
       else if (next === "canvas") agentosNavActive = "canvas";
       else if (next === "chats") agentosNavActive = "accounts";
       desktopRailAiPage = 0;
@@ -26942,12 +26941,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+    document.querySelectorAll<HTMLButtonElement>("[data-xiaodou-think-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const m = btn.dataset.xiaodouThinkMode;
+        if (m === "fast" || m === "think" || m === "expert") xiaodouThinkMode = m;
+        rerenderPreservingScroll();
+      });
+    });
     const cueDirectInput = document.querySelector<HTMLTextAreaElement>("#cue-direct-input");
     const submitCueDirect = async () => {
       if (cueDirectSending || document.querySelector("#cue-direct-stop-btn")) return;
       const baseText = (cueDirectDrafts[activeDraftKey] ?? cueDirectInput?.value ?? "").trim();
       const files = directAttachedFiles[activeDraftKey] ?? [];
       if (!baseText && files.length === 0) return;
+      if (activeDirectPid === "xiaodou" && files.some((f) => (f.mimeType || "").toLowerCase().startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|heic|heif)$/i.test(f.name))) {
+        cueStageError = t("小豆轻量模式暂不支持图片附件，请切换网页模式发送");
+        rerenderPreservingScroll();
+        return;
+      }
       const uploadAllAsBinary = activeDirectPid === "muse";
       const textFiles = uploadAllAsBinary ? [] : files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = uploadAllAsBinary
@@ -26972,6 +26983,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           uuid: activeCueUuid,
           content: text,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+          xiaodouThinkMode: activeDirectPid === "xiaodou" ? xiaodouThinkMode : undefined,
         });
         forceChatScrollBottomKeys.add(directScrollKey);
         cueDirectDrafts[activeDraftKey] = "";

@@ -2028,6 +2028,75 @@ function stage5Html(): string {
   </section>`;
 }
 
+// ---- 导航独立视图（Mary 实测反馈：点左导航直接出对应内容，不滚动定位长页） ----
+// panelHtml 仍组装全部卡片（复用现有渲染/事件），渲染时按当前视图过滤卡片：
+// 每张顶层 aos-card 按锚点/标题归类，只输出当前视图的卡片；治理类卡片归
+// governance（设置页入口），不污染项目/目标等页面。
+export type AgentosPanelView =
+  | "projects" | "goals" | "skills" | "kb" | "automation" | "governance";
+let panelView: AgentosPanelView = "goals";
+export function setAgentosPanelView(v: AgentosPanelView): void { panelView = v; }
+export function getAgentosPanelView(): AgentosPanelView { return panelView; }
+
+const PANEL_VIEW_META: Record<AgentosPanelView, { title: string; desc: string }> = {
+  projects: { title: "项目", desc: "项目工作空间：资料、作品、笔记同置，产物带版本与引用。" },
+  goals: { title: "目标", desc: "新建目标、任务图、派发到已登录账号并回填。" },
+  skills: { title: "技能模式", desc: "模式/SOP 模板、技能库、团队预设与工具接入。" },
+  kb: { title: "知识库", desc: "文档/网页入库检索、长期记忆与知识回写。" },
+  automation: { title: "自动化", desc: "触发器、定时任务、速问、成本报表与运行回放。默认关，逐个开启。" },
+  governance: { title: "治理与高级", desc: "护栏、审计、评测与政策类高级卡片（设置页进入）。" },
+};
+
+function classifyCard(title: string, anchor: string): AgentosPanelView {
+  if (anchor === "projects") return "projects";
+  if (anchor === "goals") return "goals";
+  if (anchor === "kb") return "kb";
+  if (anchor === "skills" || anchor === "patterns") return "skills";
+  if (anchor === "automation") return "automation";
+  const has = (...ks: string[]) => ks.some((k) => title.includes(k));
+  if (has("项目工作空间", "产物", "Artifacts", "看板", "多账号桌面", "笔记本工具")) return "projects";
+  if (has("知识库", "长期记忆", "记忆", "知识回写")) return "kb";
+  if (has("自动化触发器", "迷你速问", "定时", "Webhook", "触发", "成本报表",
+    "运行回放", "生命周期钩子", "事件触发")) return "automation";
+  if (has("Skills", "模式/SOP", "团队预设", "技能", "MCP", "A2A", "AG-UI",
+    "工具", "沙箱", "编码智能体")) return "skills";
+  if (has("新建目标", "目标列表", "派发", "App Mode", "指挥官", "Group Chat",
+    "图大纲", "多模型", "账号池", "节点 Traces", "运行报告", "Todo",
+    "Handoff", "Checkpoint", "状态作用域", "上下文")) return "goals";
+  return "governance";
+}
+
+function filterPanelHtml(full: string): string {
+  const marker = '<section class="aos-card"';
+  const first = full.indexOf(marker);
+  if (first < 0) return full;
+  const prefix = full.slice(0, first);
+  const chunks = full.slice(first).split(marker).filter(Boolean);
+  const kept: { body: string; prio: number }[] = [];
+  let suffix = "";
+  for (const chunk of chunks) {
+    const card = marker + chunk;
+    const anchor = /data-aos-anchor="([^"]*)"/.exec(chunk)?.[1] ?? "";
+    const title = /<h3>([^<]*)<\/h3>/.exec(chunk)?.[1] ?? "";
+    // 最后一张卡片后带 </div> 收尾，分离出来保证结构完整
+    const closeIdx = card.lastIndexOf("</section>");
+    const body = closeIdx >= 0 ? card.slice(0, closeIdx + "</section>".length) : card;
+    const tail = closeIdx >= 0 ? card.slice(closeIdx + "</section>".length) : "";
+    if (tail.includes("</div>")) suffix = tail;
+    if (classifyCard(title, anchor) === panelView) {
+      // 本视图主卡（带锚点）排最前，如项目页先出项目工作空间
+      kept.push({ body, prio: anchor === panelView || (panelView === "skills" && anchor === "patterns") ? 0 : 1 });
+    }
+  }
+  kept.sort((a, b) => a.prio - b.prio);
+  const meta = PANEL_VIEW_META[panelView];
+  const header = `<section class="aos-card aos-view-head"><h3>${meta.title}</h3>
+    <div class="aos-sub">${meta.desc}</div></section>`;
+  const empty = kept.length ? ""
+    : `<section class="aos-card"><div class="aos-empty">本页暂无内容。</div></section>`;
+  return `${prefix}${header}${kept.map((k) => k.body).join("\n")}${empty}${suffix || "</div>"}`;
+}
+
 function panelHtml(): string {
   const goalRows = goals.map((g) =>
     `<div class="aos-item ${g.id === selected ? "active" : ""}">
@@ -2041,7 +2110,7 @@ function panelHtml(): string {
        ? `<button class="aos-btn primary" data-agentos-approve="${n.id}">批准</button>` : ""}
      <button class="aos-btn" data-agentos-rerun="${n.id}">从此节点重跑</button>
      </div>${n.output ? `<div class="aos-meta">${esc(n.output.slice(0, 300))}</div>` : ""}</div>`).join("");
-  return `
+  const full = `
   <div class="aos-wrap">
     ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
     <section class="aos-card" data-aos-anchor="goals"><h3>新建目标</h3>
@@ -10658,9 +10727,11 @@ function panelHtml(): string {
       <button class="aos-btn" id="agentos-enc-run">生成加密备份</button></div>
     </section>
   </div>`;
+  return filterPanelHtml(full);
 }
 
-export function renderAgentosTab(): string {
+export function renderAgentosTab(view?: AgentosPanelView): string {
+  if (view) panelView = view;
   void refresh();
   return `<div id="agentos-panel">${panelHtml()}</div>`;
 }

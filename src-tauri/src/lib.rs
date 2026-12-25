@@ -576,12 +576,13 @@ async fn send_direct_message(
   uuid: String,
   content: String,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+  xiaodou_think_mode: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送单聊消息".to_string());
   }
   mgr
-    .send_direct_message(&app, &provider_id, &uuid, &content, attachments)
+    .send_direct_message(&app, &provider_id, &uuid, &content, attachments, xiaodou_think_mode)
     .await
 }
 

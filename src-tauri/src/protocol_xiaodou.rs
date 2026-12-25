@@ -1609,6 +1609,25 @@ pub fn parse_xiaodou_conv_id_from_thread_url(raw: &str) -> Option<String> {
   None
 }
 
+/// 小豆思考档位:0=快速 1=思考 3=专家(专家消耗额度)。非法值回退快速。
+pub fn normalize_xiaodou_need_deep_think(v: i64) -> i64 {
+  match v { 1 | 3 => v, _ => 0 }
+}
+pub fn xiaodou_think_mode_value(mode: Option<&str>) -> i64 {
+  match mode { Some("think") => 1, Some("expert") => 3, _ => 0 }
+}
+/// 人机验证/风控错误码:引导切网页模式完成滑块,不做绕过。
+pub fn xiaodou_captcha_hint(code: i64) -> Option<String> {
+  if matches!(code, 710022004 | 710022002 | 710022001) {
+    Some(format!("小豆触发人机验证({code}),请切换到网页隔离模式完成滑块验证后重试"))
+  } else { None }
+}
+fn xiaodou_captcha_hint_in_text(text: &str) -> Option<String> {
+  [710022004i64, 710022002, 710022001].into_iter()
+    .find(|c| text.contains(&c.to_string()))
+    .and_then(xiaodou_captcha_hint)
+}
+
 pub async fn send_and_stream_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1617,17 +1636,10 @@ pub async fn send_and_stream_reply(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  // 网关/群聊等既有路径默认快速,不改变行为
   send_and_stream_reply_in_channel(
-    proxy_url,
-    cookie_header,
-    prompt,
-    clear_context,
-    None,
-    false,
-    progress_tx,
-    checkpoint,
-  )
-  .await
+    proxy_url, cookie_header, prompt, clear_context, None, false, 0, progress_tx, checkpoint,
+  ).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1638,6 +1650,7 @@ pub async fn send_and_stream_reply_in_channel(
   clear_context: bool,
   bound_thread_url: Option<&str>,
   create_dedicated_channel: bool,
+  need_deep_think: i64,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
@@ -1707,7 +1720,7 @@ pub async fn send_and_stream_reply_in_channel(
   option.insert("answer_with_suggest".to_string(), json!(false));
   option.insert("agent_mode".to_string(), json!(1));
   option.insert("tts_switch".to_string(), json!(false));
-  option.insert("need_deep_think".to_string(), json!(0));
+  option.insert("need_deep_think".to_string(), json!(normalize_xiaodou_need_deep_think(need_deep_think)));
   option.insert("click_clear_context".to_string(), json!(effective_clear_context));
   option.insert("from_suggest".to_string(), json!(false));
   option.insert("is_regen".to_string(), json!(false));
@@ -1810,6 +1823,9 @@ pub async fn send_and_stream_reply_in_channel(
   }
   if status >= 400 {
     let err_body = resp.text().await.unwrap_or_default();
+    if let Some(hint) = xiaodou_captcha_hint_in_text(&err_body) {
+      return ProtocolOutcome::FallbackWebView(hint);
+    }
     if err_body.contains("710012001") {
       return ProtocolOutcome::NeedsAuth("小豆登录态已失效 (710012001)".to_string());
     }
@@ -1891,12 +1907,18 @@ pub async fn send_and_stream_reply_in_channel(
   flush_frame(&mut cur_event, &mut cur_data_lines, &mut acc, &progress_tx);
 
   if let Some(code) = acc.error_code {
+    if let Some(hint) = xiaodou_captcha_hint(code) {
+      return ProtocolOutcome::FallbackWebView(hint);
+    }
     if code == 710012001 || code == 710012002 {
       return ProtocolOutcome::NeedsAuth(format!("小豆登录态已失效 ({code})"));
     }
   }
   if let Some(ref err_msg) = acc.error_msg {
     if acc.combined_text().is_empty() && !stream_errored {
+      if let Some(hint) = xiaodou_captcha_hint_in_text(err_msg) {
+        return ProtocolOutcome::FallbackWebView(hint);
+      }
       return ProtocolOutcome::FallbackWebView(err_msg.clone());
     }
   }
@@ -2784,6 +2806,18 @@ pub async fn verify_sms_login(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn xiaodou_think_mode_and_captcha_hint() {
+    assert_eq!(xiaodou_think_mode_value(None), 0);
+    assert_eq!(xiaodou_think_mode_value(Some("fast")), 0);
+    assert_eq!(xiaodou_think_mode_value(Some("think")), 1);
+    assert_eq!(xiaodou_think_mode_value(Some("expert")), 3);
+    assert_eq!(normalize_xiaodou_need_deep_think(99), 0);
+    assert!(xiaodou_captcha_hint(710022004).unwrap().contains("网页隔离模式"));
+    assert!(xiaodou_captcha_hint(710012001).is_none());
+    assert!(xiaodou_captcha_hint_in_text("{\"error_code\":710022004}").is_some());
+  }
 
   #[test]
   fn extract_session_picks_valid_cookie() {
