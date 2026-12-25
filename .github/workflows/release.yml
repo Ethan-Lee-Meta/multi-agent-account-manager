@@ -5,6 +5,12 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      platforms:
+        description: Platforms to build (windows = test build, all = full multi-platform)
+        type: choice
+        options: [windows, all]
+        default: windows
+        required: true
       android_variant:
         description: Android build type
         type: choice
@@ -22,6 +28,7 @@ permissions:
 
 jobs:
   desktop:
+    if: github.ref_type == 'tag' || inputs.platforms == 'all' || matrix.name == 'Windows'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 70
@@ -154,6 +161,7 @@ jobs:
           if-no-files-found: error
 
   android:
+    if: github.ref_type == 'tag' || inputs.platforms == 'all'
     name: Android
     runs-on: ubuntu-24.04
     timeout-minutes: 70
@@ -388,6 +396,7 @@ jobs:
           if-no-files-found: error
 
   ios:
+    if: github.ref_type == 'tag' || inputs.platforms == 'all'
     name: iOS (Unsigned IPA)
     runs-on: macos-15
     timeout-minutes: 60
@@ -471,7 +480,7 @@ jobs:
   publish:
     name: Publish Release
     needs: [desktop, android, ios]
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.android_variant == 'release')
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.android_variant == 'release' && inputs.platforms == 'all')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
