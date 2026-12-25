@@ -1890,7 +1890,7 @@ function panelHtml(): string {
   return `
   <div class="aos-wrap">
     ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
-    <section class="aos-card"><h3>新建目标</h3>
+    <section class="aos-card" data-aos-anchor="goals"><h3>新建目标</h3>
       <div class="aos-sub">选模板展开任务图，再派发到已登录账号自动回填。</div>
       <input class="aos-input" id="agentos-title" placeholder="目标，如：分析新能源行业机会" />
       <div class="aos-row">
@@ -1950,7 +1950,7 @@ function panelHtml(): string {
       ${goalTracesHtml()}
       <div class="aos-row"><button class="aos-btn" id="agentos-traces-clear" ${selected ? "" : "disabled"}>清空当前目标记录</button></div>
     </section>
-    <section class="aos-card"><h3>知识库</h3>
+    <section class="aos-card" data-aos-anchor="kb"><h3>知识库</h3>
       <div class="aos-row"><input class="aos-input" id="agentos-kb-file" style="flex:1;width:auto" placeholder="导入文件路径（pdf/docx/xlsx/md/txt）" />
       <button class="aos-btn" id="agentos-kb-import-file">导入文件</button></div>
       <div class="aos-row"><input class="aos-input" id="agentos-kb-url" style="flex:1;width:auto" placeholder="导入网页 URL" />
@@ -2202,7 +2202,7 @@ function panelHtml(): string {
       <button class="aos-btn primary" id="agentos-eval-score">评分并保存运行</button></div>
       ${evalOut ? `<pre class="aos-meta" style="white-space:pre-wrap;max-height:280px;overflow:auto">${esc(evalOut.slice(0, 6000))}</pre>` : ""}
     </section>
-    <section class="aos-card"><h3>Skills 库（SKILL.md）</h3>
+    <section class="aos-card" data-aos-anchor="skills"><h3>Skills 库（SKILL.md）</h3>
       <div class="aos-sub">标准 Agent Skills 格式：frontmatter name/description + 正文。
       列表只显示元数据（渐进披露），按任务描述匹配后才取全文；
       同名导入留版本快照可回滚。匹配结果可写入当前目标变量 skill_context 注入派发。</div>
@@ -6915,7 +6915,7 @@ function panelHtml(): string {
     
     
     
-    <section class="aos-card"><h3>项目工作空间（Board，§148）</h3>
+    <section class="aos-card" data-aos-anchor="projects"><h3>项目工作空间（Board，§148）</h3>
       <div class="aos-sub">每个项目独立工作空间：资料与作品同置保留原始链接可引用核对，成果可编辑+版本找回，成员管理/编辑/查看，导出 PDF/Word/Markdown/图片卡。借鉴 YouMind AI 工作空间功能形态（用户指定来源）。</div>
       <div class="aos-row">
         <input class="aos-input" id="agentos-board-title" style="flex:1;width:auto;min-width:140px" placeholder="新项目名" />
@@ -6949,6 +6949,7 @@ function panelHtml(): string {
       ${boardItems.slice(0, 30).map((i) =>
         `<div class="aos-item" style="margin-bottom:8px"><div class="aos-meta">[${esc(String(i.kind ?? ""))}] ${esc(String(i.title ?? ""))}${i.grp ? " · 分组 " + esc(String(i.grp)) : ""}${Number(i.favorite) ? " · ★" : ""}</div>
         ${i.url ? `<div class="aos-meta">原始链接：${esc(String(i.url))}</div>` : ""}
+        ${i.source_goal_id ? `<div class="aos-meta">来源目标 ${esc(String(i.source_goal_id).slice(0, 8))}…${i.source_node_id ? " · 来源任务 " + esc(String(i.source_node_id).slice(0, 8)) + "…" : ""}</div>` : ""}
         <div class="aos-meta">${esc(String(i.content ?? "").slice(0, 300))}</div>
         <div class="aos-row">
           <button class="aos-btn" data-board-versions="${esc(String(i.id ?? ""))}">版本</button>
@@ -6956,6 +6957,10 @@ function panelHtml(): string {
           <button class="aos-btn" data-board-copy="${esc(String(i.id ?? ""))}">复制</button>
           <button class="aos-btn" data-board-refresh="${esc(String(i.id ?? ""))}">资料重抓</button>
           <button class="aos-btn" data-board-translate="${esc(String(i.id ?? ""))}">翻译</button>
+          <button class="aos-btn" data-project-diff="${esc(String(i.id ?? ""))}">与上一版 Diff</button>
+          <button class="aos-btn" data-project-export-md="${esc(String(i.id ?? ""))}">导出 MD</button>
+          <button class="aos-btn" data-project-export-html="${esc(String(i.id ?? ""))}">导出 HTML</button>
+          <button class="aos-btn" data-project-expand="${esc(String(i.id ?? ""))}">展开全文</button>
         </div></div>`).join("") || `<div class="aos-empty">项目暂无条目</div>`}
       </div>
       <div class="aos-row">
@@ -6968,6 +6973,17 @@ function panelHtml(): string {
         <button class="aos-btn" id="agentos-board-skillshare">分享技能</button>
       </div>
       <div class="aos-meta">成员：${esc(boardMembers.map((m) => `${String(m.email ?? "")}(${String(m.role ?? "")})`).join("、") || "无")} · 项目技能：${esc(boardSkills.map((x) => String(x.skill ?? "")).join("、") || "无")}</div>
+      <div class="aos-row">
+        <input class="aos-input" id="agentos-project-source" style="flex:1;width:auto;min-width:180px" placeholder="来源入库：填 URL 或本地文件路径（pdf/docx/md/txt）" />
+        <button class="aos-btn" id="agentos-project-ingest-url">URL 入库</button>
+        <button class="aos-btn" id="agentos-project-ingest-file">文件入库</button>
+        <button class="aos-btn" id="agentos-project-artifact">当前目标产物进项目</button>
+      </div>
+      <div class="aos-row">
+        <button class="aos-btn" id="agentos-project-memory">项目记忆索引</button>
+        <button class="aos-btn" id="agentos-project-compile">编译概念页</button>
+        <span class="aos-meta">索引只给目录预览，展开才看全文；概念页由来源词频确定性编译、带出处</span>
+      </div>
       <div class="aos-row">
         <button class="aos-btn" data-board-export="markdown">导出 Markdown</button>
         <button class="aos-btn" data-board-export="word">导出 Word</button>
@@ -15924,6 +15940,55 @@ document.addEventListener("click", (ev) => {
       .then((st) => { boardOut = st.note + "\n" + st.link; return refresh(); })
       .catch(fail);
   }
+  // ---- 阶段 2：项目/产物层 ----
+  const ingest = (kind: string) => {
+    const v = val("agentos-project-source");
+    void invoke<{ note: string }>("agentos_project_source_ingest", {
+      boardId: boardCurrent, kind, title: "",
+      url: kind === "url" ? v : "", path: kind === "file" ? v : "", content: "",
+    }).then(done).catch(fail);
+  };
+  if (t.id === "agentos-project-ingest-url") ingest("url");
+  if (t.id === "agentos-project-ingest-file") ingest("file");
+  if (t.id === "agentos-project-artifact") {
+    if (!selected) { boardOut = "先在目标列表选中一个目标，再把产物进项目"; void refresh(); }
+    else void invoke<{ note: string }>("agentos_project_artifact_save",
+      { boardId: boardCurrent, goalId: selected }).then(done).catch(fail);
+  }
+  if (t.id === "agentos-project-memory") {
+    void invoke<{ items: Record<string, unknown>[]; note: string }>(
+      "agentos_project_memory_index", { boardId: boardCurrent })
+      .then((st) => { boardOut = st.note + "\n" + st.items.map((i) =>
+        `[${String(i.kind ?? "")}] ${String(i.title ?? "")}（${String(i.chars ?? 0)} 字）${i.url ? " " + String(i.url) : ""}\n  ${String(i.preview ?? "")}`).join("\n");
+        return refresh(); }).catch(fail);
+  }
+  if (t.id === "agentos-project-compile") {
+    void invoke<{ note: string }>("agentos_project_compile",
+      { boardId: boardCurrent }).then(done).catch(fail);
+  }
+  const diffId = t.getAttribute("data-project-diff");
+  if (diffId) void invoke<{ items: Record<string, unknown>[] }>(
+      "agentos_board_versions", { itemId: diffId })
+    .then((st) => {
+      const prev = st.items.find((v) => String(v.origin ?? "").startsWith("before_"))
+        ?? st.items[1];
+      return invoke<{ diff: string; note: string }>("agentos_project_diff",
+        { itemId: diffId, versionA: prev ? String(prev.id ?? "") : "", versionB: "" });
+    })
+    .then((st) => { boardOut = st.note + "\n" + st.diff; return refresh(); })
+    .catch(fail);
+  const expMd = t.getAttribute("data-project-export-md");
+  const expHtml = t.getAttribute("data-project-export-html");
+  if (expMd || expHtml) void invoke<{ body: string; filename: string; note: string }>(
+      "agentos_project_export_item",
+      { itemId: expMd ?? expHtml, format: expMd ? "markdown" : "html" })
+    .then((st) => { boardOut = st.note + " · " + st.filename + "\n" + st.body; return refresh(); })
+    .catch(fail);
+  const expandId = t.getAttribute("data-project-expand");
+  if (expandId) void invoke<{ item: Record<string, unknown>; note: string }>(
+      "agentos_project_memory_expand", { boardId: boardCurrent, itemId: expandId })
+    .then((st) => { boardOut = st.note + "\n" + String(st.item.content ?? ""); return refresh(); })
+    .catch(fail);
 });
 document.addEventListener("click", (ev) => {
   const t = ev.target as HTMLElement;

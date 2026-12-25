@@ -30,7 +30,23 @@ pub fn ensure_tables(s: &Store) -> Result<(), String> {
      CREATE TABLE IF NOT EXISTS board_skills(
        id TEXT PRIMARY KEY, board_id TEXT, skill TEXT,
        created_at_ms INTEGER);",
-  ).map_err(|e| e.to_string())
+  ).map_err(|e| e.to_string())?;
+  // 阶段 2 产物溯源列（旧库迁移：缺列才加）
+  let mut stmt = s.conn.prepare("PRAGMA table_info(board_items)")
+    .map_err(|e| e.to_string())?;
+  let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))
+    .map_err(|e| e.to_string())?
+    .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+  for (col, ddl) in [
+    ("source_goal_id", "ALTER TABLE board_items ADD COLUMN source_goal_id TEXT DEFAULT ''"),
+    ("source_node_id", "ALTER TABLE board_items ADD COLUMN source_node_id TEXT DEFAULT ''"),
+    ("citations", "ALTER TABLE board_items ADD COLUMN citations TEXT DEFAULT '[]'"),
+  ] {
+    if !cols.iter().any(|c| c == col) {
+      s.conn.execute(ddl, []).map_err(|e| e.to_string())?;
+    }
+  }
+  Ok(())
 }
 
 fn rows(s: &Store, sql: &str, p: &[&dyn rusqlite::ToSql])
@@ -168,7 +184,7 @@ pub fn agentos_board_item_add(app: AppHandle, board_id: String,
     if title.trim().is_empty() { return Err("标题不能为空".into()); }
     let id = uuid::Uuid::new_v4().to_string();
     s.conn.execute(
-      "INSERT INTO board_items VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?8,?8)",
+      "INSERT INTO board_items(id,board_id,kind,title,url,content,grp,favorite,archived,sort_key,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?8,?8)",
       params![id, board_id, kind, title.trim(), url.trim(), content,
         grp.trim(), now_ms()]).map_err(|e| e.to_string())?;
     snapshot(s, &id, "created")?;
@@ -253,7 +269,7 @@ pub fn agentos_board_item_manage(app: AppHandle, action: String,
         } else { target_board.trim().to_string() };
         let nid = uuid::Uuid::new_v4().to_string();
         s.conn.execute(
-          "INSERT INTO board_items VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?8,?8)",
+          "INSERT INTO board_items(id,board_id,kind,title,url,content,grp,favorite,archived,sort_key,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,0,0,?8,?8,?8)",
           params![nid, dest, it["kind"].as_str().unwrap_or("note"),
             format!("{}（副本）", it["title"].as_str().unwrap_or("")),
             it["url"].as_str().unwrap_or(""),
@@ -534,7 +550,7 @@ pub fn agentos_board_translate(app: AppHandle, item_id: String,
       it["url"].as_str().unwrap_or(""),
       it["content"].as_str().unwrap_or(""));
     s.conn.execute(
-      "INSERT INTO board_items VALUES(?1,?2,'work',?3,?4,?5,?6,0,0,?7,?7,?7)",
+      "INSERT INTO board_items(id,board_id,kind,title,url,content,grp,favorite,archived,sort_key,created_at_ms,updated_at_ms) VALUES(?1,?2,'work',?3,?4,?5,?6,0,0,?7,?7,?7)",
       params![nid, it["board_id"].as_str().unwrap_or(""),
         format!("{}（翻译任务）", it["title"].as_str().unwrap_or("")),
         it["url"].as_str().unwrap_or(""), prompt,
@@ -561,6 +577,414 @@ pub fn agentos_board_share(app: AppHandle, board_id: String)
   })
 }
 
+// ---------- 阶段 2：项目/产物层 ----------
+
+/// 从文本提取引用链接（http/https URL，去重保序）。
+pub fn extract_citations(text: &str) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  for tok in text.split(|c: char| c.is_whitespace() || "()[]<>\"'，。；、".contains(c)) {
+    let t = tok.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    if (t.starts_with("https://") || t.starts_with("http://"))
+      && t.len() > 10 && !out.iter().any(|x| x == t) {
+      out.push(t.to_string());
+    }
+  }
+  out
+}
+
+fn goal_report_text(s: &Store, goal_id: &str) -> Result<(String, String, String), String> {
+  let goal = s.conn.query_row(
+    "SELECT id,title,input,template,status,budget_limit,budget_spent,created_at_ms FROM goals WHERE id=?1",
+    params![goal_id],
+    |r| Ok(super::store::Goal {
+      id: r.get(0)?, title: r.get(1)?, input: r.get(2)?, template: r.get(3)?,
+      status: r.get(4)?, budget_limit: r.get(5)?, budget_spent: r.get(6)?,
+      created_at_ms: r.get(7)?,
+    }),
+  ).map_err(|_| "goal 不存在".to_string())?;
+  let nodes = super::load_nodes(s, goal_id)?;
+  let report = super::enhance::build_report(&goal, &nodes, &s.list_events(goal_id, 0)?);
+  // 来源任务：优先报告/验收类已完成节点，否则最后一个已完成节点
+  let src_node = nodes.iter().rev()
+    .find(|n| n.status == "done" && (n.title.contains("报告") || n.kind.contains("report")))
+    .or_else(|| nodes.iter().rev().find(|n| n.status == "done"))
+    .map(|n| n.id.clone()).unwrap_or_default();
+  Ok((goal.title, report, src_node))
+}
+
+/// 研究报告/目标产物进项目：board_id 为空时按目标标题找或建项目。
+/// 同一目标重复保存更新同一产物并留版本（幂等），带来源目标/任务与引用链接。
+#[tauri::command]
+pub fn agentos_project_artifact_save(app: AppHandle, board_id: String,
+  goal_id: String) -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    ensure_tables(s)?;
+    let (title, report, src_node) = goal_report_text(s, &goal_id)?;
+    let citations = extract_citations(&report);
+    let bid = if !board_id.trim().is_empty() {
+      board_id.trim().to_string()
+    } else {
+      let found = rows(s,
+        "SELECT id FROM boards WHERE title=?1 AND archived=0 ORDER BY updated_at_ms DESC LIMIT 1",
+        &[&title])?;
+      match found.first().and_then(|b| b["id"].as_str()) {
+        Some(id) => id.to_string(),
+        None => {
+          let id = uuid::Uuid::new_v4().to_string();
+          s.conn.execute("INSERT INTO boards VALUES(?1,?2,0,0,'',?3,?3)",
+            params![id, title, now_ms()]).map_err(|e| e.to_string())?;
+          id
+        }
+      }
+    };
+    let cites_json = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".into());
+    let existing = rows(s,
+      "SELECT id FROM board_items WHERE board_id=?1 AND source_goal_id=?2 AND kind='work' LIMIT 1",
+      &[&bid, &goal_id])?;
+    let (item_id, note) = match existing.first().and_then(|i| i["id"].as_str()) {
+      Some(id) => {
+        let id = id.to_string();
+        snapshot(s, &id, "before_artifact_update")?;
+        s.conn.execute(
+          "UPDATE board_items SET title=?1, content=?2, source_node_id=?3, citations=?4, updated_at_ms=?5 WHERE id=?6",
+          params![format!("{title}（研究报告）"), report, src_node, cites_json, now_ms(), id],
+        ).map_err(|e| e.to_string())?;
+        snapshot(s, &id, "artifact_updated")?;
+        (id, "产物已更新进项目（旧版留版本可 Diff/找回）".to_string())
+      }
+      None => {
+        let id = uuid::Uuid::new_v4().to_string();
+        s.conn.execute(
+          "INSERT INTO board_items(id,board_id,kind,title,url,content,grp,favorite,archived,sort_key,created_at_ms,updated_at_ms,source_goal_id,source_node_id,citations) \
+           VALUES(?1,?2,'work',?3,'',?4,'产物',0,0,?5,?5,?5,?6,?7,?8)",
+          params![id, bid, format!("{title}（研究报告）"), report, now_ms(),
+            goal_id, src_node, cites_json],
+        ).map_err(|e| e.to_string())?;
+        snapshot(s, &id, "artifact_created")?;
+        (id, "研究报告产物已进项目".to_string())
+      }
+    };
+    touch_board(s, &bid);
+    Ok(serde_json::json!({ "boardId": bid, "itemId": item_id,
+      "citations": citations, "sourceNodeId": src_node,
+      "note": format!("{note}：引用链接 {} 个", citations.len()) }))
+  })
+}
+
+/// 行级 Diff（LCS）：version_a/version_b 为版本 id，空表示当前内容。
+pub fn line_diff(a: &str, b: &str) -> Vec<(char, String)> {
+  let av: Vec<&str> = a.lines().collect();
+  let bv: Vec<&str> = b.lines().collect();
+  let (n, m) = (av.len(), bv.len());
+  let mut dp = vec![vec![0usize; m + 1]; n + 1];
+  for i in (0..n).rev() {
+    for j in (0..m).rev() {
+      dp[i][j] = if av[i] == bv[j] { dp[i + 1][j + 1] + 1 }
+        else { dp[i + 1][j].max(dp[i][j + 1]) };
+    }
+  }
+  let (mut i, mut j, mut out) = (0, 0, Vec::new());
+  while i < n && j < m {
+    if av[i] == bv[j] { out.push((' ', av[i].to_string())); i += 1; j += 1; }
+    else if dp[i + 1][j] >= dp[i][j + 1] { out.push(('-', av[i].to_string())); i += 1; }
+    else { out.push(('+', bv[j].to_string())); j += 1; }
+  }
+  while i < n { out.push(('-', av[i].to_string())); i += 1; }
+  while j < m { out.push(('+', bv[j].to_string())); j += 1; }
+  out
+}
+
+#[tauri::command]
+pub fn agentos_project_diff(app: AppHandle, item_id: String,
+  version_a: String, version_b: String) -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    ensure_tables(s)?;
+    let content_of = |vid: &str| -> Result<String, String> {
+      if vid.trim().is_empty() {
+        let it = rows(s, "SELECT content FROM board_items WHERE id=?1", &[&item_id])?;
+        Ok(it.first().and_then(|x| x["content"].as_str()).unwrap_or("").to_string())
+      } else {
+        let v = rows(s, "SELECT content FROM board_versions WHERE id=?1 AND item_id=?2",
+          &[&vid, &item_id])?;
+        v.first().and_then(|x| x["content"].as_str()).map(|x| x.to_string())
+          .ok_or_else(|| "版本不存在".to_string())
+      }
+    };
+    let a = content_of(&version_a)?;
+    let b = content_of(&version_b)?;
+    // 防爆：超大文本只比前 2000 行并明示截断
+    let trunc = a.lines().count() > 2000 || b.lines().count() > 2000;
+    let a2: String = a.lines().take(2000).collect::<Vec<_>>().join("\n");
+    let b2: String = b.lines().take(2000).collect::<Vec<_>>().join("\n");
+    let diff = line_diff(&a2, &b2);
+    let added = diff.iter().filter(|(c, _)| *c == '+').count();
+    let removed = diff.iter().filter(|(c, _)| *c == '-').count();
+    let text = diff.iter().map(|(c, l)| format!("{c} {l}"))
+      .collect::<Vec<_>>().join("\n");
+    Ok(serde_json::json!({ "diff": text, "added": added, "removed": removed,
+      "note": format!("Diff：+{added} 行 / -{removed} 行{}",
+        if trunc { "（文本超 2000 行，仅比前 2000 行）" } else { "" }) }))
+  })
+}
+
+/// 单产物导出 md/html，尾部带来源与引用链接。
+#[tauri::command]
+pub fn agentos_project_export_item(app: AppHandle, item_id: String,
+  format: String) -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    ensure_tables(s)?;
+    let it = rows(s, "SELECT * FROM board_items WHERE id=?1", &[&item_id])?;
+    let it = it.first().ok_or("条目不存在")?.clone();
+    let title = it["title"].as_str().unwrap_or("产物").to_string();
+    let content = it["content"].as_str().unwrap_or("").to_string();
+    let url = it["url"].as_str().unwrap_or("").to_string();
+    let goal_id = it["source_goal_id"].as_str().unwrap_or("").to_string();
+    let node_id = it["source_node_id"].as_str().unwrap_or("").to_string();
+    let citations: Vec<String> = serde_json::from_str(
+      it["citations"].as_str().unwrap_or("[]")).unwrap_or_default();
+    let mut md = format!("# {title}\n\n{content}\n");
+    if !url.is_empty() { md += &format!("\n原始链接：{url}\n"); }
+    if !goal_id.is_empty() {
+      md += &format!("\n来源目标：{goal_id}");
+      if !node_id.is_empty() { md += &format!(" · 来源任务：{node_id}"); }
+      md += "\n";
+    }
+    if !citations.is_empty() {
+      md += "\n## 引用链接\n";
+      for (i, c) in citations.iter().enumerate() {
+        md += &format!("\n{}. {c}", i + 1);
+      }
+      md += "\n";
+    }
+    let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;");
+    let (body, ext) = match format.as_str() {
+      "markdown" | "md" => (md, "md"),
+      "html" => (format!(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{}</title>\
+         <style>body{{font-family:sans-serif;max-width:860px;margin:40px auto;padding:0 20px;line-height:1.7}}pre{{white-space:pre-wrap}}</style></head>\
+         <body><pre>{}</pre></body></html>", esc(&title), esc(&md)), "html"),
+      _ => return Err("format 须为 markdown/html".into()),
+    };
+    Ok(serde_json::json!({ "body": body, "ext": ext,
+      "filename": format!("{title}.{ext}"),
+      "note": format!("已导出 {ext}（含来源与 {} 个引用链接）", citations.len()) }))
+  })
+}
+
+/// 来源入库到项目：kind=url（抓取）| file（本地文档）| text（粘贴文本）。
+/// 入库为 source 条目，保留原始链接/路径，引用可核对。
+#[tauri::command]
+pub async fn agentos_project_source_ingest(app: AppHandle, board_id: String,
+  kind: String, title: String, url: String, path: String, content: String)
+  -> Result<serde_json::Value, String> {
+  if board_id.trim().is_empty() { return Err("先打开一个项目再入库来源".into()); }
+  let (mut t, link, text) = match kind.as_str() {
+    "url" => {
+      if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("只支持 http/https URL".into());
+      }
+      let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build().map_err(|e| e.to_string())?;
+      let resp = client.get(&url).send().await
+        .map_err(|e| format!("抓取失败：{e}"))?;
+      if !resp.status().is_success() {
+        return Err(format!("抓取 HTTP {}", resp.status().as_u16()));
+      }
+      let html = resp.text().await.map_err(|e| e.to_string())?;
+      let text = super::extra::strip_html(&html);
+      if text.trim().is_empty() { return Err("网页无可提取文本".into()); }
+      (title.clone(), url.clone(), text)
+    }
+    "file" => {
+      let p = std::path::Path::new(&path);
+      let name = p.file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.clone());
+      let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+      let text = if ["txt", "md", "markdown", "csv", "json", "log"].contains(&ext.as_str()) {
+        std::fs::read_to_string(p).map_err(|e| format!("读取文件失败: {e}"))?
+      } else {
+        let bytes = std::fs::read(p).map_err(|e| format!("读取文件失败: {e}"))?;
+        use base64::Engine;
+        let att = crate::protocol_client::DirectUploadAttachment {
+          name: name.clone(), mime_type: String::new(),
+          data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+          size: bytes.len(), local_path: Some(path.clone()), extracted_text: None,
+        };
+        crate::doc_extract::extract_attachment_text(&att)
+          .ok_or_else(|| format!("无法提取该文件文本（.{ext}），支持 pdf/docx/xlsx/txt/md 等"))?
+      };
+      if text.trim().is_empty() { return Err("文件无可提取文本".into()); }
+      (if title.trim().is_empty() { name } else { title.clone() }, path.clone(), text)
+    }
+    "text" => {
+      if content.trim().is_empty() { return Err("粘贴文本为空".into()); }
+      (title.clone(), url.clone(), content.clone())
+    }
+    _ => return Err("kind 须为 url/file/text".into()),
+  };
+  if t.trim().is_empty() { t = link.clone(); }
+  let text: String = text.chars().take(200_000).collect();
+  let citations = extract_citations(&text);
+  with_store(&app, |s| {
+    ensure_tables(s)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    s.conn.execute(
+      "INSERT INTO board_items(id,board_id,kind,title,url,content,grp,favorite,archived,sort_key,created_at_ms,updated_at_ms,citations) \
+       VALUES(?1,?2,'source',?3,?4,?5,'来源',0,0,?6,?6,?6,?7)",
+      params![id, board_id, t.trim(), link, text, now_ms(),
+        serde_json::to_string(&citations).unwrap_or_else(|_| "[]".into())],
+    ).map_err(|e| e.to_string())?;
+    snapshot(s, &id, "source_ingested")?;
+    touch_board(s, &board_id);
+    Ok(serde_json::json!({ "id": id,
+      "note": format!("来源已入库：{}（{} 字，原始链接保留，内含引用 {} 个）",
+        t.trim(), text.chars().count(), citations.len()) }))
+  })
+}
+
+/// 项目记忆索引（渐进披露第一层）：只给目录与预览，不倾倒全文。
+#[tauri::command]
+pub fn agentos_project_memory_index(app: AppHandle, board_id: String)
+  -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    ensure_tables(s)?;
+    let items = rows(s,
+      "SELECT id,kind,title,url,grp,source_goal_id,substr(content,1,160) AS preview, \
+       length(content) AS chars, updated_at_ms FROM board_items \
+       WHERE board_id=?1 AND archived=0 ORDER BY kind ASC, updated_at_ms DESC LIMIT 200",
+      &[&board_id])?;
+    let counts = |k: &str| items.iter().filter(|i| i["kind"].as_str() == Some(k)).count();
+    Ok(serde_json::json!({ "items": items,
+      "note": format!("项目记忆索引：来源 {} · 产物 {} · 笔记/概念页 {}（点展开看全文）",
+        counts("source"), counts("work"), counts("note")) }))
+  })
+}
+
+/// 项目记忆展开（渐进披露第二层）：按需取单条全文。
+#[tauri::command]
+pub fn agentos_project_memory_expand(app: AppHandle, board_id: String,
+  item_id: String) -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    ensure_tables(s)?;
+    let it = rows(s,
+      "SELECT * FROM board_items WHERE id=?1 AND board_id=?2",
+      &[&item_id, &board_id])?;
+    let it = it.first().ok_or("条目不存在或不在该项目")?.clone();
+    Ok(serde_json::json!({ "item": it,
+      "note": format!("已展开「{}」全文", it["title"].as_str().unwrap_or("")) }))
+  })
+}
+
+/// 来源编译为概念页（最小实现，Rust 确定性词频）：
+/// 从项目来源/产物提取高频概念，生成或更新「概念页」笔记，带来源引用。
+pub fn concept_terms(texts: &[String], top: usize) -> Vec<(String, usize)> {
+  use std::collections::HashMap;
+  const STOP: &[&str] = &["的", "了", "是", "在", "和", "与", "或", "等", "为", "以",
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "will"];
+  let mut freq: HashMap<String, usize> = HashMap::new();
+  for text in texts {
+    let chars: Vec<char> = text.chars().collect();
+    // 中文二元组
+    for w in chars.windows(2) {
+      if w.iter().all(|c| ('\u{4e00}'..='\u{9fff}').contains(c)) {
+        let term: String = w.iter().collect();
+        if !STOP.contains(&term.as_str()) { *freq.entry(term).or_default() += 1; }
+      }
+    }
+    // 英文词（>=4 字母）
+    for tok in text.split(|c: char| !c.is_ascii_alphabetic()) {
+      let t = tok.to_lowercase();
+      if t.len() >= 4 && !STOP.contains(&t.as_str()) {
+        *freq.entry(t).or_default() += 1;
+      }
+    }
+  }
+  let mut v: Vec<(String, usize)> = freq.into_iter()
+    .filter(|(_, n)| *n >= 3).collect();
+  v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+  v.truncate(top);
+  v
+}
+
+#[tauri::command]
+pub fn agentos_project_compile(app: AppHandle, board_id: String)
+  -> Result<serde_json::Value, String> {
+  with_store(&app, |s| {
+    ensure_tables(s)?;
+    let sources = rows(s,
+      "SELECT id,title,url,content FROM board_items \
+       WHERE board_id=?1 AND archived=0 AND kind IN ('source','work') \
+       ORDER BY updated_at_ms DESC LIMIT 100", &[&board_id])?;
+    if sources.is_empty() {
+      return Err("项目里还没有来源/产物，先入库来源或保存研究报告产物".into());
+    }
+    let texts: Vec<String> = sources.iter()
+      .map(|i| format!("{} {}", i["title"].as_str().unwrap_or(""),
+        i["content"].as_str().unwrap_or(""))).collect();
+    let terms = concept_terms(&texts, 12);
+    if terms.is_empty() {
+      return Err("来源文本太少，未提取到高频概念（需同一概念出现≥3 次）".into());
+    }
+    let mut pages = Vec::new();
+    for (term, n) in &terms {
+      let hits: Vec<&serde_json::Value> = sources.iter()
+        .filter(|i| i["content"].as_str().unwrap_or("").contains(term.as_str())
+          || i["title"].as_str().unwrap_or("").to_lowercase().contains(term.as_str()))
+        .collect();
+      let mut body = format!("# 概念页：{term}\n\n在项目来源中出现 {n} 次，涉及 {} 个来源/产物。\n\n## 出处\n", hits.len());
+      for h in &hits {
+        body += &format!("\n- 《{}》", h["title"].as_str().unwrap_or(""));
+        let u = h["url"].as_str().unwrap_or("");
+        if !u.is_empty() { body += &format!("（{u}）"); }
+        // 摘录首个命中句
+        let content = h["content"].as_str().unwrap_or("");
+        if let Some(pos) = content.to_lowercase().find(term.as_str()) {
+          let start = content[..pos].rfind(['。', '\n']).map(|i| i + 1).unwrap_or(0);
+          let end = content[pos..].find(['。', '\n']).map(|i| pos + i + 1)
+            .unwrap_or(content.len());
+          let excerpt: String = content[start..end].chars().take(200).collect();
+          body += &format!("\n  > {}", excerpt.trim());
+        }
+      }
+      let cites: Vec<String> = hits.iter()
+        .filter_map(|h| h["url"].as_str()).filter(|u| !u.is_empty())
+        .map(|u| u.to_string()).collect();
+      let title = format!("概念页：{term}");
+      let existing = rows(s,
+        "SELECT id FROM board_items WHERE board_id=?1 AND kind='note' AND grp='概念页' AND title=?2 LIMIT 1",
+        &[&board_id, &title])?;
+      match existing.first().and_then(|i| i["id"].as_str()) {
+        Some(id) => {
+          let id = id.to_string();
+          snapshot(s, &id, "before_compile")?;
+          s.conn.execute(
+            "UPDATE board_items SET content=?1, citations=?2, updated_at_ms=?3 WHERE id=?4",
+            params![body, serde_json::to_string(&cites).unwrap_or_else(|_| "[]".into()),
+              now_ms(), id]).map_err(|e| e.to_string())?;
+          snapshot(s, &id, "compiled")?;
+        }
+        None => {
+          let id = uuid::Uuid::new_v4().to_string();
+          s.conn.execute(
+            "INSERT INTO board_items(id,board_id,kind,title,url,content,grp,favorite,archived,sort_key,created_at_ms,updated_at_ms,citations) \
+             VALUES(?1,?2,'note',?3,'',?4,'概念页',0,0,?5,?5,?5,?6)",
+            params![id, board_id, title, body, now_ms(),
+              serde_json::to_string(&cites).unwrap_or_else(|_| "[]".into())],
+          ).map_err(|e| e.to_string())?;
+          snapshot(s, &id, "compiled")?;
+        }
+      }
+      pages.push(term.clone());
+    }
+    touch_board(s, &board_id);
+    Ok(serde_json::json!({ "pages": pages,
+      "note": format!("已编译 {} 个概念页（词频确定性提取，带出处引用）：{}",
+        pages.len(), pages.join("、")) }))
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -573,12 +997,25 @@ mod tests {
       params![bid]).unwrap();
     let iid = uuid::Uuid::new_v4().to_string();
     s.conn.execute(
-      "INSERT INTO board_items VALUES(?1,?2,'source','资料','https://example.com','原文','分组',0,0,1,1,1)",
+      "INSERT INTO board_items(id,board_id,kind,title,url,content,grp,favorite,archived,sort_key,created_at_ms,updated_at_ms) VALUES(?1,?2,'source','资料','https://example.com','原文','分组',0,0,1,1,1)",
       params![iid, bid]).unwrap();
     snapshot(&s, &iid, "created").unwrap();
     let v = rows(&s, "SELECT * FROM board_versions WHERE item_id=?1",
       &[&iid]).unwrap();
     assert_eq!(v.len(), 1);
     assert_eq!(strip_tags("<p>你好</p> 世界"), "你好 世界");
+  }
+  #[test]
+  fn stage2_citations_diff_concepts() {
+    let cites = extract_citations(
+      "见 https://example.com/a 和 (https://example.com/b)。重复 https://example.com/a");
+    assert_eq!(cites, vec!["https://example.com/a", "https://example.com/b"]);
+    let d = line_diff("a\nb\nc", "a\nx\nc\nd");
+    assert_eq!(d.iter().filter(|(c, _)| *c == '+').count(), 2);
+    assert_eq!(d.iter().filter(|(c, _)| *c == '-').count(), 1);
+    let terms = concept_terms(
+      &["多智能体协作 多智能体协作 多智能体协作 agent agent agent".to_string()], 5);
+    assert!(terms.iter().any(|(t, n)| t == "agent" && *n == 3));
+    assert!(terms.iter().any(|(_, n)| *n >= 3));
   }
 }

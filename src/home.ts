@@ -149,24 +149,54 @@ export function renderHomeTab(): string {
   return `<div id="home-panel">${panelHtml()}</div>`;
 }
 
-function navHtml(): string {
+// ---- 常驻左侧导航（Mary 实测反馈：点击跳转后导航不能消失） ----
+// main.ts 在 home/agentos/canvas/chats 各视图都渲染 renderAgentosNav(activeKey)，
+// 点击经 agentos-nav 事件通知 main.ts 切 tab（可带 anchor 定位 agentos 页内卡片）。
+export type AgentosNavKey =
+  | "home" | "projects" | "goals" | "hub" | "accounts" | "skills"
+  | "kb" | "approvals" | "runs" | "settings" | "canvas";
+
+const NAV_HIDDEN_KEY = "agentos-nav-hidden";
+let navHidden = (() => {
+  try { return localStorage.getItem(NAV_HIDDEN_KEY) === "1"; } catch { return false; }
+})();
+function setNavHidden(hidden: boolean): void {
+  navHidden = hidden;
+  try { localStorage.setItem(NAV_HIDDEN_KEY, hidden ? "1" : "0"); } catch { /* 忽略 */ }
+  // 通知 main.ts 整页重渲染（导航列在 main 布局里）；home 页内再 paint 一次保焦点逻辑
+  window.dispatchEvent(new CustomEvent("agentos-nav-rerender"));
+}
+
+export function renderAgentosNav(active: AgentosNavKey): string {
+  if (navHidden) {
+    return `<div class="agentos-nav-col is-hidden">
+      <button class="agentos-nav-expand" data-agentos-nav-toggle="show" type="button"
+        title="展开 AgentOS 导航" aria-label="展开 AgentOS 导航">»</button>
+    </div>`;
+  }
   const pending = overview?.pendingApprovals.length ?? 0;
-  const item = (label: string, nav: string, active: boolean, badge = 0) =>
-    `<button class="home-nav-item ${active ? "active" : ""}" data-home-nav="${nav}" type="button">
+  const running = overview?.runningNodes.length ?? 0;
+  const item = (label: string, key: AgentosNavKey, badge = 0) =>
+    `<button class="home-nav-item ${active === key ? "active" : ""}" data-agentos-nav="${key}" type="button">
        <span>${label}</span>${badge > 0 ? `<span class="home-badge">${badge}</span>` : ""}
      </button>`;
-  return `<nav class="home-nav" aria-label="AgentOS 导航">
-    ${item("总控", "view:home", view === "home")}
-    ${item("项目", "tab:agentos", false)}
-    ${item("目标", "tab:agentos", false)}
-    ${item("Agent Hub", "view:hub", view === "hub", overview?.runningNodes.length ?? 0)}
-    ${item("账号", "tab:chats", false)}
-    ${item("技能模式", "tab:agentos", false)}
-    ${item("知识库", "tab:agentos", false)}
-    ${item("审批", "view:approvals", view === "approvals", pending)}
-    ${item("运行记录", "view:runs", view === "runs")}
-    ${item("设置", "view:settings", view === "settings")}
-  </nav>`;
+  return `<div class="agentos-nav-col">
+    <nav class="home-nav" aria-label="AgentOS 导航">
+      ${item("总控", "home")}
+      ${item("项目", "projects")}
+      ${item("目标", "goals")}
+      ${item("Agent Hub", "hub", running)}
+      ${item("账号", "accounts")}
+      ${item("技能模式", "skills")}
+      ${item("知识库", "kb")}
+      ${item("创作工作台", "canvas")}
+      ${item("审批", "approvals", pending)}
+      ${item("运行记录", "runs")}
+      ${item("设置", "settings")}
+      <button class="home-nav-item agentos-nav-hide" data-agentos-nav-toggle="hide" type="button"
+        title="隐藏导航列（左侧留展开按钮）"><span>« 收起导航</span></button>
+    </nav>
+  </div>`;
 }
 
 function bannersHtml(): string {
@@ -370,7 +400,6 @@ function panelHtml(): string {
     : view === "settings" ? settingsHtml()
     : `${composerHtml()}${pendingPlanHtml()}${goalsHtml()}`;
   return `<div class="home-wrap">
-    ${navHtml()}
     <main class="home-main">
       ${accountBarHtml()}
       ${bannersHtml()}
@@ -496,6 +525,7 @@ async function approveAndDispatch(): Promise<void> {
     }
     await dispatchGoal(goal.id, acc.providerId, acc.uuid);
     if (pendingPlan?.goal.id === goal.id) pendingPlan.dispatched = true;
+    await saveArtifactToProject(goal.id);
     notice = `${notice ? notice + " " : ""}派发流程已结束，请在目标卡查看节点状态与验收对照。`;
   } catch (e) {
     fail(e);
@@ -507,6 +537,17 @@ async function approveAndDispatch(): Promise<void> {
   }
 }
 
+// 阶段 2：研究报告产物自动进项目（按目标标题找/建项目，幂等更新留版本）
+async function saveArtifactToProject(goalId: string): Promise<void> {
+  try {
+    const r = await invoke<{ note: string }>("agentos_project_artifact_save",
+      { boardId: "", goalId });
+    notice = `${notice ? notice + " " : ""}${r.note}，可在「项目」查看。`;
+  } catch (e) {
+    actionError = `产物进项目失败（报告本身不受影响，可到项目页手动保存）：${String(e)}`;
+  }
+}
+
 async function dispatchExisting(goalId: string): Promise<void> {
   actionError = ""; notice = "";
   const acc = selectedAccount();
@@ -515,6 +556,7 @@ async function dispatchExisting(goalId: string): Promise<void> {
   try {
     await dispatchGoal(goalId, acc.providerId, acc.uuid);
     notice = "派发流程已结束，请查看节点状态与验收对照。";
+    await saveArtifactToProject(goalId);
   } catch (e) {
     fail(e);
   } finally {
@@ -581,11 +623,34 @@ async function loadSafety(): Promise<void> {
 
 document.addEventListener("click", (ev) => {
   const t = ev.target as HTMLElement;
+  // 常驻导航（在 home-panel 之外也存在，须先于 home-panel 守卫处理）
+  const toggle = t.closest<HTMLElement>("[data-agentos-nav-toggle]")?.dataset.agentosNavToggle;
+  if (toggle) { setNavHidden(toggle === "hide"); return; }
+  const navKey = t.closest<HTMLElement>("[data-agentos-nav]")?.dataset.agentosNav as AgentosNavKey | undefined;
+  if (navKey) {
+    const go = (tab: string, anchor?: string) =>
+      window.dispatchEvent(new CustomEvent("agentos-nav", { detail: { tab, anchor, key: navKey } }));
+    if (navKey === "accounts") go("chats");
+    else if (navKey === "canvas") go("canvas");
+    else if (navKey === "projects") go("agentos", "projects");
+    else if (navKey === "goals") go("agentos", "goals");
+    else if (navKey === "skills") go("agentos", "skills");
+    else if (navKey === "kb") go("agentos", "kb");
+    else {
+      view = navKey === "home" ? "home" : navKey;
+      actionError = "";
+      go("home");
+      paint();
+      void refresh();
+      if (view === "settings") void loadSafety();
+    }
+    return;
+  }
   if (!t.closest("#home-panel")) return;
   const nav = t.closest<HTMLElement>("[data-home-nav]")?.dataset.homeNav;
   if (nav) {
     if (nav.startsWith("tab:")) {
-      window.dispatchEvent(new CustomEvent("agentos-nav", { detail: nav.slice(4) }));
+      window.dispatchEvent(new CustomEvent("agentos-nav", { detail: { tab: nav.slice(4) } }));
     } else if (nav.startsWith("view:")) {
       view = nav.slice(5) as View;
       actionError = "";

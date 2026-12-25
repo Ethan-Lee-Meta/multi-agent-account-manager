@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import { renderAgentosTab } from "./agentos";
 import { renderCanvasTab } from "./canvas";
-import { renderHomeTab } from "./home";
+import { renderHomeTab, renderAgentosNav, type AgentosNavKey } from "./home";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -3509,16 +3509,37 @@ function changeDesktopTab(next: DesktopTab): void {
   }
 }
 
-// 总控首页左导航跳转（home.ts 发出）：项目/目标/技能模式/知识库→agentos，账号→chats
+// AgentOS 常驻左导航（home.ts 发出）：项目/目标/技能模式/知识库→agentos 页内锚点，
+// 账号→chats，创作工作台→canvas，总控/Hub/审批/运行记录/设置→home 子视图。
+// 导航列在各视图都渲染（见 renderDesktop 主布局），点击不消失，可主动隐藏。
+let agentosNavActive: AgentosNavKey = "home";
 window.addEventListener("agentos-nav", (ev) => {
-  const next = (ev as CustomEvent<string>).detail;
+  const detail = (ev as CustomEvent<{ tab?: string; anchor?: string; key?: AgentosNavKey }>).detail ?? {};
+  const next = detail.tab ?? "";
   if (next !== "agentos" && next !== "chats" && next !== "home" && next !== "canvas") return;
+  if (detail.key) agentosNavActive = detail.key;
   trackFeature(`tab.${next}`);
   changeDesktopTab(next);
   desktopRailAiPage = 0;
   desktopQuickMenuOpen = false;
   lastSyncedDesktopLayoutKey = "";
   syncDesktopOverlayActive();
+  rerenderPreservingScroll();
+  syncDesktopLeftPaneWidthToBackend(true);
+  if (detail.anchor) {
+    const anchor = detail.anchor;
+    // agentos 面板异步 refresh 后重绘，锚点可能稍后才出现：多次尝试定位
+    let tries = 0;
+    const locate = () => {
+      const el = document.querySelector(`[data-aos-anchor="${anchor}"]`);
+      if (el) { el.scrollIntoView({ block: "start", behavior: "smooth" }); return; }
+      if (++tries < 10) setTimeout(locate, 300);
+    };
+    setTimeout(locate, 60);
+  }
+});
+window.addEventListener("agentos-nav-rerender", () => {
+  lastSyncedDesktopLayoutKey = "";
   rerenderPreservingScroll();
   syncDesktopLeftPaneWidthToBackend(true);
 });
@@ -19460,6 +19481,8 @@ function render(): void {
         ${renderSponsorBannerStrip("desktop")}
         <div class="wx-workspace-body">
           ${splitLeftVisible ? renderDesktopLeftRail(snapshot) : ""}
+          ${splitLeftVisible && (desktopTab === "home" || desktopTab === "agentos" || desktopTab === "canvas" || desktopTab === "chats")
+            ? renderAgentosNav(agentosNavActive) : ""}
           ${
             splitLeftVisible
               ? `<div class="wx-seam-toggle-slot is-left">
@@ -20603,6 +20626,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!next) return;
       trackFeature(`tab.${next}`);
       changeDesktopTab(next);
+      if (next === "home") agentosNavActive = "home";
+      else if (next === "agentos") agentosNavActive = "goals";
+      else if (next === "canvas") agentosNavActive = "canvas";
+      else if (next === "chats") agentosNavActive = "accounts";
       desktopRailAiPage = 0;
       desktopQuickMenuOpen = false;
       const extTab = findDesktopExtensionTab(next);

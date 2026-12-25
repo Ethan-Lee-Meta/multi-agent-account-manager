@@ -17853,8 +17853,14 @@ html[data-theme="dark"] .update-grace-banner {
 /* AgentOS 总控首页（home.ts） */
 .home-stage{min-width:0;flex:1}
 #home-panel{height:100%;min-height:0}
-.home-wrap{display:grid;grid-template-columns:196px minmax(0,1fr);height:100%;min-height:0;background:var(--stage-bg)}
-.home-nav{display:flex;flex-direction:column;gap:4px;padding:16px 12px;border-right:1px solid var(--border);background:var(--rail-bg);overflow-y:auto}
+.home-wrap{display:grid;grid-template-columns:minmax(0,1fr);height:100%;min-height:0;background:var(--stage-bg)}
+.agentos-nav-col{flex:0 0 196px;width:196px;min-height:0;display:flex;background:var(--rail-bg);border-right:1px solid var(--border)}
+.agentos-nav-col .home-nav{flex:1;min-height:0}
+.agentos-nav-col.is-hidden{flex:0 0 34px;width:34px;align-items:flex-start;justify-content:center;padding-top:14px}
+.agentos-nav-expand{width:26px;height:34px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text-main);cursor:pointer;font-size:14px}
+.agentos-nav-expand:hover{background:var(--rail-hover)}
+.agentos-nav-hide{margin-top:auto;color:var(--text-sub)}
+.home-nav{display:flex;flex-direction:column;gap:4px;padding:16px 12px;overflow-y:auto}
 .home-nav-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;border:1px solid transparent;border-radius:10px;background:transparent;color:var(--text-main);font-size:13.5px;cursor:pointer;text-align:left}
 .home-nav-item:hover{background:var(--rail-hover)}
 .home-nav-item.active{background:var(--rail-active);border-color:var(--card-active-border);font-weight:600}
