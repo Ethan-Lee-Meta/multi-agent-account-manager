@@ -10778,10 +10778,19 @@ async function dispatchWithFailover(
   const maxAttempts = policy.maxAttempts > 0 ? policy.maxAttempts : 99;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const fresh = await invoke<PoolAcc[]>("agentos_pool_list").catch(() => pool);
+    // 阶段4 fallback 顺序：治理策略配置靠前优先，未配置按负载（lastOk）
+    const gov = await invoke<{ fallbackOrder: string[] }>(
+      "agentos_gov_policy_get").catch(() => null);
+    const order = gov?.fallbackOrder ?? [];
+    const rank = (a: PoolAcc) => {
+      const i = order.indexOf(`${a.providerId}:${a.accountUuid}`);
+      return i >= 0 ? i : order.length + 1;
+    };
     const candidates = fresh
       .filter((a) => a.enabled && a.cooldownUntilMs <= Date.now() && !tried.has(a.id))
-      .sort((a, b) => (a as unknown as { lastOkMs: number }).lastOkMs
-        - (b as unknown as { lastOkMs: number }).lastOkMs);
+      .sort((a, b) => rank(a) - rank(b)
+        || (a as unknown as { lastOkMs: number }).lastOkMs
+          - (b as unknown as { lastOkMs: number }).lastOkMs);
     const acc = candidates[0];
     // ModelRouter 档位账号优先（首试），失败后仍走账号池故障转移
     const pid = (attempt === 0 && routed?.providerId)
@@ -10828,6 +10837,11 @@ async function dispatchWithFailover(
       await invoke("send_direct_message",
         { providerId: pid, uuid, content: prompt, attachments: undefined });
       let reply = await waitReply(pid, uuid, since, runSecs, idleSecs);
+      // 阶段4 流式规则：默认只提示，拦截需用户在设置开启
+      const stream = await invoke<{ action: string; note: string }>(
+        "agentos_gov_stream_check", { text: reply }).catch(() => null);
+      if (stream?.action === "block") throw new Error(stream.note);
+      if (stream?.action === "warn") message = `节点「${item.title}」${stream.note}`;
       const guardRequired = (document.getElementById("agentos-guard-required") as HTMLInputElement)?.value.trim() ?? "";
       const guardMin = Number((document.getElementById("agentos-guard-minlen") as HTMLInputElement)?.value ?? 0);
       const guardJson = (document.getElementById("agentos-guard-json") as HTMLInputElement)?.checked ?? false;
@@ -11007,7 +11021,19 @@ async function dispatchWithFailover(
       if (acc) {
         await invoke("agentos_pool_report",
           { id: acc.id, ok: false, note: msg }).catch(() => {});
-        continue; // 换下一个账号
+        // 阶段4 接力切号裁决：自动切号默认关，关时不换号、停待用户处理
+        const dec = await invoke<{ allowed: boolean; note: string }>(
+          "agentos_gov_switch_decide",
+          { goalId: selected, nodeTitle: item.title,
+            fromAccount: acc.label || acc.id.slice(0, 6),
+            toAccount: "下一个账号", reason: msg.slice(0, 200) })
+          .catch(() => null);
+        if (dec && !dec.allowed) {
+          message = `节点「${item.title}」账号失败：${msg}。${dec.note}`;
+          recordTrace("failed", "", msg, failures.length);
+          break;
+        }
+        continue; // 自动切号已开启：换下一个账号（已留审计事件）
       }
       break;
     }

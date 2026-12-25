@@ -576,7 +576,9 @@ function saveViewport(): void {
 
 // ---- 执行引擎（阶段B）：拓扑推进，text 复用账号派发，媒体节点可插拔执行器 ----
 type SnapMsg = { role: string; content: string; status: string; createdAtMs: number };
-type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[] };
+type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[];
+  accounts?: { providerId: string; uuid: string; alias?: string;
+    authState?: string; quotaPercent?: number | null }[] };
 
 async function waitReply(providerId: string, uuid: string, sinceMs: number): Promise<string> {
   for (let i = 0; i < 120; i++) {
@@ -841,6 +843,16 @@ async function runCanvas(): Promise<void> {
     const snap = await invoke<Snap>("get_manager_state").catch(() => null);
     const seen = new Map<string, { providerId: string; accountUuid: string; label: string;
       online: boolean; quotaUsedPercent: number; running: number }>();
+    // 阶段4 真实配额：账号 quotaPercent（已用%）接入能力池路由，
+    // 无数据才 -1 未知；在线=已登录
+    for (const a of snap?.accounts ?? []) {
+      const key = `${a.providerId}:${a.uuid}`;
+      seen.set(key, { providerId: a.providerId, accountUuid: a.uuid,
+        label: a.alias || a.uuid,
+        online: a.authState === "authenticated",
+        quotaUsedPercent: typeof a.quotaPercent === "number" ? a.quotaPercent : -1,
+        running: 0 });
+    }
     for (const c of snap?.cueDirectChats ?? []) {
       const key = `${c.providerId ?? ""}:${c.accountUuid}`;
       if (!seen.has(key)) seen.set(key, { providerId: c.providerId ?? "",

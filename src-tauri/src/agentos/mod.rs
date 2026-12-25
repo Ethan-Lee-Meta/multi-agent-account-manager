@@ -29,6 +29,7 @@ pub mod desk;
 pub mod omp;
 pub mod research;
 pub mod patterns;
+pub mod governance;
 pub mod store;
 
 use rusqlite::params;
@@ -490,6 +491,13 @@ pub fn agentos_advance(app: AppHandle, goal_id: String) -> Result<Vec<TaskNode>,
     }
     let nodes = load_nodes(s, &goal_id)?;
     let ready = ready_node_ids(&nodes)?;
+    // 阶段4 预算硬门禁：本批预计超上限则暂停待确认，不派发（Rust 裁决）
+    let batch = ready.iter()
+      .filter(|id| nodes.iter().any(|n| &n.id == *id && n.kind != "approval"))
+      .count() as i64;
+    if batch > 0 && !governance::budget_gate_in_store(s, &goal_id, batch)? {
+      return Ok(vec![]);
+    }
     let mut dispatch = vec![];
     for id in ready {
       let node = nodes.iter().find(|n| n.id == id).unwrap().clone();
@@ -506,6 +514,12 @@ pub fn agentos_advance(app: AppHandle, goal_id: String) -> Result<Vec<TaskNode>,
           .execute("UPDATE task_nodes SET status='running' WHERE id=?1", params![id])
           .map_err(|e| e.to_string())?;
         s.append_event(&goal_id, "node.started", &node.title)?;
+        // Watchdog 启动时间存 settings（不加列，避免破坏位置 INSERT）
+        let _ = s.conn.execute(
+          "INSERT INTO agentos_settings VALUES(?1,?2)
+           ON CONFLICT(key) DO UPDATE SET value=?2",
+          params![format!("node_started:{id}"), store::now_ms().to_string()],
+        );
         dispatch.push(node);
       }
     }

@@ -287,6 +287,16 @@ pub fn normalize_subtopics(subtopics: &[String]) -> Result<Vec<String>, String> 
 /// → 交叉评审（依赖全部子题）→ 撰写研究报告（依赖评审）
 /// → 验收核对 verify（依赖报告）。
 pub fn build_research_nodes(topic: &str, subtopics: &[String]) -> Vec<ResearchNodeSpec> {
+  build_research_nodes_advisor(topic, subtopics, false)
+}
+
+/// advisor=true 时在报告后、验收前加 Advisor 冷启动金鱼审查节点：
+/// 只读报告产物挑引用/逻辑缺口，不共享研究过程（阶段4，默认关）。
+pub fn build_research_nodes_advisor(
+  topic: &str,
+  subtopics: &[String],
+  advisor: bool,
+) -> Vec<ResearchNodeSpec> {
   let topic = topic.trim();
   let sub_list = subtopics
     .iter()
@@ -351,6 +361,21 @@ pub fn build_research_nodes(topic: &str, subtopics: &[String]) -> Vec<ResearchNo
     ),
     depends_on: vec!["review".into()],
   });
+  if advisor {
+    nodes.push(ResearchNodeSpec {
+      key: "advisor".into(),
+      title: "Advisor 冷启动审查".into(),
+      kind: "task".into(),
+      prompt: format!(
+        "你是 Advisor 冷启动审查员（金鱼审查）。研究主题：{topic}\n\
+         你没有参与前面的调研，只允许依据上游的研究报告产物本身审查，不要假设研究过程：\n\
+         1. 逐条核对报告结论的引用编号与来源清单是否对应、引用是否真支撑结论。\n\
+         2. 挑逻辑跳跃、口径不一致、把推测写成事实之处。\n\
+         3. 只输出问题清单与严重程度，不要重写报告，不要补充无来源说法。"
+      ),
+      depends_on: vec!["report".into()],
+    });
+  }
   nodes.push(ResearchNodeSpec {
     key: "verify".into(),
     title: "验收核对".into(),
@@ -403,7 +428,8 @@ pub(crate) fn create_research_in_store(
               goal.budget_limit, goal.budget_spent, goal.created_at_ms],
     )
     .map_err(|e| e.to_string())?;
-  let specs = build_research_nodes(&topic, &subtopics);
+  let advisor = super::governance::policy_get_in_store(s).advisor_enabled;
+  let specs = build_research_nodes_advisor(&topic, &subtopics, advisor);
   let ids: HashMap<String, String> = specs
     .iter()
     .map(|n| (n.key.clone(), uuid::Uuid::new_v4().to_string()))

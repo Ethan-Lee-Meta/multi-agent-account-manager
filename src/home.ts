@@ -11,6 +11,11 @@ type HomeGoal = {
 type PendingApproval = { goalId: string; goalTitle: string; nodeId: string; title: string };
 type RunningNode = { goalId: string; goalTitle: string; nodeId: string; title: string; status: string };
 type Safety = { autoApprove: boolean; autoSwitch: boolean };
+type GovPolicy = { nodeTimeoutSecs: number; maxRetriesCap: number;
+  quotaThresholdPercent: number; cooldownMinutes: number;
+  fallbackOrder: string[]; streamBlockEnabled: boolean;
+  streamKeywords: string[]; advisorEnabled: boolean };
+type WatchdogHit = { goalTitle: string; title: string; note: string };
 type HomeOverview = {
   goals: HomeGoal[]; runningGoals: number;
   pendingApprovals: PendingApproval[]; runningNodes: RunningNode[];
@@ -31,6 +36,8 @@ let view: View = "home";
 let overview: HomeOverview | null = null;
 let accounts: Account[] = [];
 let safety: Safety = { autoApprove: false, autoSwitch: false };
+let gov: GovPolicy | null = null;
+let watchdogHits: WatchdogHit[] = [];
 let loadError = ""; // 读操作降级标注（不静默吞）
 let actionError = "";
 let notice = "";
@@ -130,6 +137,15 @@ async function refresh(): Promise<void> {
       }
     } else {
       errors.push(`账号列表加载失败（get_manager_state）：${String(snap.reason)}`);
+    }
+    // 阶段4 Watchdog：超时节点标记待处理并通知（不自动重试）
+    const wd = await invoke<WatchdogHit[]>("agentos_gov_watchdog_scan").catch(() => []);
+    if (wd.length) {
+      watchdogHits = wd;
+      void invoke("agentos_notify_failure", {
+        title: "AgentOS Watchdog：节点超时待处理",
+        detail: wd.map((h) => `${h.goalTitle}「${h.title}」${h.note}`).join("；"),
+      }).catch(() => {});
     }
     loadError = errors.join("；");
   } finally {
@@ -350,6 +366,10 @@ function hubHtml(): string {
 function approvalsHtml(): string {
   const rows = overview?.pendingApprovals ?? [];
   return `<section class="aos-card"><h3>审批 · 待确认计划</h3>
+    ${watchdogHits.length ? `<div class="home-error">Watchdog 待处理：${watchdogHits.map((h) => esc(`${h.goalTitle}「${h.title}」${h.note}`)).join("；")}</div>` : ""}
+    ${rows.length > 1 ? `<span class="aos-row">
+      <button class="aos-btn primary" id="home-approve-all" type="button">全部批准（${rows.length}）</button>
+      <button class="aos-btn" id="home-reject-all" type="button">全部否决</button></span>` : ""}
     ${rows.length ? `<div class="aos-grid">${rows.map((p) => `
       <div class="aos-item"><span class="aos-title">${esc(p.title)}</span>
         <span class="aos-meta">目标：${esc(p.goalTitle)}</span>
@@ -390,6 +410,36 @@ function settingsHtml(): string {
     ${safety.autoApprove || safety.autoSwitch
       ? `<div class="home-error">风险提示：${[safety.autoApprove ? "自动审批" : "", safety.autoSwitch ? "自动切号" : ""].filter(Boolean).join("、")}已开启，相关确认与账号选择将不再逐次征求你的同意。</div>`
       : ""}
+  </section>
+  <section class="aos-card"><h3>设置 · 调度治理（阶段4）</h3>
+    <div class="aos-meta">预算硬门禁与切号裁决由 Rust 执行；流式拦截、Advisor 默认关。</div>
+    ${gov ? `
+    <label class="home-switch-row"><span><strong>节点超时（秒）</strong>
+      <span class="aos-meta">Watchdog 超时标记待处理并通知，不自动重试烧额度。</span></span>
+      <input type="number" id="gov-timeout" value="${gov.nodeTimeoutSecs}" min="60" /></label>
+    <label class="home-switch-row"><span><strong>重试上限封顶</strong></span>
+      <input type="number" id="gov-retries" value="${gov.maxRetriesCap}" min="0" max="10" /></label>
+    <label class="home-switch-row"><span><strong>配额阈值（%）</strong>
+      <span class="aos-meta">账号配额占用达到此值视为不可用，路由跳过。</span></span>
+      <input type="number" id="gov-quota" value="${gov.quotaThresholdPercent}" min="50" max="100" /></label>
+    <label class="home-switch-row"><span><strong>失败冷却（分钟）</strong></span>
+      <input type="number" id="gov-cooldown" value="${gov.cooldownMinutes}" min="0" /></label>
+    <label class="home-switch-row"><span><strong>Fallback 顺序</strong>
+      <span class="aos-meta">每行一个 providerId:accountUuid，靠前优先；空=按负载。</span></span>
+      <textarea id="gov-fallback" rows="3">${esc(gov.fallbackOrder.join("\n"))}</textarea></label>
+    <label class="home-switch-row"><span><strong>流式敏感词</strong>
+      <span class="aos-meta">每行一个；默认只提示不拦截。</span></span>
+      <textarea id="gov-keywords" rows="3">${esc(gov.streamKeywords.join("\n"))}</textarea></label>
+    <label class="home-switch-row">
+      <input type="checkbox" id="gov-stream-block" ${gov.streamBlockEnabled ? "checked" : ""} />
+      <span><strong>流式规则拦截</strong>
+      <span class="aos-meta">开启后命中敏感词/空输出的回复将被拦截不回填；默认关（只提示）。</span></span></label>
+    <label class="home-switch-row">
+      <input type="checkbox" id="gov-advisor" ${gov.advisorEnabled ? "checked" : ""} />
+      <span><strong>Advisor 冷启动审查</strong>
+      <span class="aos-meta">开启后研究报告在验收前加金鱼审查节点（只读报告挑引用/逻辑缺口）；默认关。</span></span></label>
+    <button class="aos-btn primary" id="gov-save" type="button">保存调度治理设置</button>`
+    : `<div class="aos-empty">调度治理设置加载中…</div>`}
   </section>`;
 }
 
@@ -613,6 +663,7 @@ async function saveSafety(next: Safety): Promise<void> {
 async function loadSafety(): Promise<void> {
   try {
     safety = await invoke<Safety>("agentos_safety_get");
+    gov = await invoke<GovPolicy>("agentos_gov_policy_get");
   } catch (e) {
     loadError = `安全开关读取失败（agentos_safety_get），下方显示总览中的值，可能不准：${String(e)}`;
   }
@@ -687,6 +738,35 @@ document.addEventListener("click", (ev) => {
   if (dispatchBtn?.dataset.homeDispatch) { void dispatchExisting(dispatchBtn.dataset.homeDispatch); return; }
   const approveBtn = t.closest<HTMLElement>("[data-home-approve]");
   if (approveBtn?.dataset.homeApprove) { void decideApproval(approveBtn.dataset.homeApprove, true); return; }
+  if (t.closest("#home-approve-all") || t.closest("#home-reject-all")) {
+    const approved = !!t.closest("#home-approve-all");
+    const ids = (overview?.pendingApprovals ?? []).map((x) => x.nodeId);
+    void invoke<number>("agentos_gov_approve_batch", { nodeIds: ids, approved })
+      .then((n) => { notice = `已批量${approved ? "批准" : "否决"} ${n} 项（逐项留痕）。`; return refresh(); })
+      .catch(fail);
+    return;
+  }
+  if (t.closest("#gov-save") && gov) {
+    const num = (id: string, d: number) =>
+      Number((document.getElementById(id) as HTMLInputElement)?.value ?? d);
+    const lines = (id: string) =>
+      ((document.getElementById(id) as HTMLTextAreaElement)?.value ?? "")
+        .split("\n").map((x) => x.trim()).filter(Boolean);
+    const next: GovPolicy = {
+      nodeTimeoutSecs: num("gov-timeout", gov.nodeTimeoutSecs),
+      maxRetriesCap: num("gov-retries", gov.maxRetriesCap),
+      quotaThresholdPercent: num("gov-quota", gov.quotaThresholdPercent),
+      cooldownMinutes: num("gov-cooldown", gov.cooldownMinutes),
+      fallbackOrder: lines("gov-fallback"),
+      streamKeywords: lines("gov-keywords"),
+      streamBlockEnabled: (document.getElementById("gov-stream-block") as HTMLInputElement)?.checked ?? false,
+      advisorEnabled: (document.getElementById("gov-advisor") as HTMLInputElement)?.checked ?? false,
+    };
+    void invoke<GovPolicy>("agentos_gov_policy_set", { policy: next })
+      .then((saved) => { gov = saved; notice = "调度治理设置已保存。"; paint(); })
+      .catch(fail);
+    return;
+  }
   const rejectBtn = t.closest<HTMLElement>("[data-home-reject]");
   if (rejectBtn?.dataset.homeReject) { void decideApproval(rejectBtn.dataset.homeReject, false); }
 });
