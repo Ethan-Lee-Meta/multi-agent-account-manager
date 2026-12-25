@@ -78,6 +78,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: package-lock.json
       - name: Apply private extension overlay
         if: steps.pro_overlay.outputs.enabled == 'true'
         shell: bash
@@ -94,7 +95,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
-      - run: npm ci
+          shared-key: desktop-${{ matrix.name }}
+          cache-on-failure: true
+          cache-workspace-crates: true
+          cache-targets: true
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-${{ matrix.name }}-node-modules-${{ hashFiles('package-lock.json', 'package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.name }}-node-modules-
+      - if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        run: npm ci
+      - name: Cache sing-box sidecar binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/binaries/sing-box-*
+            src-tauri/binaries/.sing-box-version-*
+          key: ${{ runner.os }}-${{ matrix.name }}-sing-box-${{ hashFiles('scripts/fetch-sing-box.mjs') }}
       - name: Fetch sing-box sidecar binaries
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
       - name: Build social-bridge sidecar binaries
