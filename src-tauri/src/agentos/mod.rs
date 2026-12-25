@@ -30,6 +30,7 @@ pub mod omp;
 pub mod research;
 pub mod patterns;
 pub mod governance;
+pub mod automation;
 pub mod store;
 
 use rusqlite::params;

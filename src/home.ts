@@ -170,7 +170,7 @@ export function renderHomeTab(): string {
 // 点击经 agentos-nav 事件通知 main.ts 切 tab（可带 anchor 定位 agentos 页内卡片）。
 export type AgentosNavKey =
   | "home" | "projects" | "goals" | "hub" | "accounts" | "skills"
-  | "kb" | "approvals" | "runs" | "settings" | "canvas";
+  | "kb" | "approvals" | "runs" | "settings" | "canvas" | "automation";
 
 const NAV_HIDDEN_KEY = "agentos-nav-hidden";
 let navHidden = (() => {
@@ -208,6 +208,7 @@ export function renderAgentosNav(active: AgentosNavKey): string {
       ${item("创作工作台", "canvas")}
       ${item("审批", "approvals", pending)}
       ${item("运行记录", "runs")}
+      ${item("自动化", "automation")}
       ${item("设置", "settings")}
       <button class="home-nav-item agentos-nav-hide" data-agentos-nav-toggle="hide" type="button"
         title="隐藏导航列（左侧留展开按钮）"><span>« 收起导航</span></button>
@@ -687,6 +688,7 @@ document.addEventListener("click", (ev) => {
     else if (navKey === "goals") go("agentos", "goals");
     else if (navKey === "skills") go("agentos", "skills");
     else if (navKey === "kb") go("agentos", "kb");
+    else if (navKey === "automation") go("agentos", "automation");
     else {
       view = navKey === "home" ? "home" : navKey;
       actionError = "";

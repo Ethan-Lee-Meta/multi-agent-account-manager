@@ -1414,6 +1414,31 @@ let skillLib: { skills: Record<string, unknown>[];
   assignments: Record<string, unknown>[] } | null = null;
 let patternOut = "";
 
+// 阶段5：自动化触发/知识回写/成本报表/回放/速问
+type AutoTrigger = { id: string; name: string; kind: string; condition: string;
+  action: string; actionTitle: string; actionInput: string; template: string;
+  budgetLimit: number; budgetCap: number; targetGoalId: string;
+  cooldownSecs: number; enabled: boolean; nextRunMs: number;
+  lastFiredMs: number; lastResult: string };
+type Writeback = { id: string; goalId: string; goalTitle: string;
+  artifactId: string; title: string; preview: string; citation: string;
+  status: string; createdAtMs: number };
+type CostReport = { byGoal: Record<string, unknown>[];
+  byAccount: Record<string, unknown>[]; byDay: Record<string, unknown>[];
+  byWeek: Record<string, unknown>[]; note: string };
+type ReplayStep = { seq: number; kind: string; payload: string;
+  createdAtMs: number; goalStatus: string; started: number; done: number;
+  failed: number };
+let autoTriggers: AutoTrigger[] = [];
+let writebacks: Writeback[] = [];
+let costReport: CostReport | null = null;
+let replaySteps: ReplayStep[] = [];
+let replayIdx = 0;
+let replayTimer: ReturnType<typeof setInterval> | null = null;
+let quickSettings: { enabled: boolean; shortcut: string; registered: boolean;
+  note: string } | null = null;
+let stage5Out = "";
+
 async function refresh(): Promise<void> {
   try {
     goals = await invoke<Goal[]>("agentos_list_goals");
@@ -1441,6 +1466,14 @@ async function refresh(): Promise<void> {
     credStatus = await invoke<typeof credStatus>("agentos_credential_status").catch(() => null);
     scheduleRuns = await invoke<ScheduleRun[]>("agentos_schedule_runs_list",
       { limit: 20 }).catch(() => []);
+    autoTriggers = await invoke<AutoTrigger[]>(
+      "agentos_auto_trigger_list").catch(() => []);
+    writebacks = await invoke<Writeback[]>(
+      "agentos_writeback_list").catch(() => []);
+    costReport = await invoke<CostReport>("agentos_cost_report",
+      { tzOffsetMinutes: -new Date().getTimezoneOffset() }).catch(() => null);
+    quickSettings = await invoke<typeof quickSettings>(
+      "agentos_quick_get").catch(() => null);
     a2aAgents = await invoke<A2aAgent[]>("agentos_a2a_agent_list").catch(() => []);
     a2aPublish = await invoke<typeof a2aPublish>("agentos_a2a_card_get").catch(() => null);
     evalDatasets = await invoke<EvalDataset[]>("agentos_eval_dataset_list").catch(() => []);
@@ -1892,6 +1925,109 @@ function goalAppField(pm: GAppParam): string {
       type="${pm.paramType === "number" ? "number" : "text"}" value="${esc(cur)}" /></label>`;
 }
 
+
+function stage5Html(): string {
+  const kindLbl: Record<string, string> = { cron: "定时", file: "文件变化",
+    goal_done: "目标完成" };
+  const trigRows = autoTriggers.map((t) => `<div class="aos-item"><div class="aos-meta">
+    <strong>${esc(t.name)}</strong> ${kindLbl[t.kind] ?? esc(t.kind)}「${esc(t.condition || "任一目标")}」
+    → ${t.action === "dispatch_goal" ? "派发已有目标" : `建目标「${esc(t.actionTitle)}」预算 ${t.budgetLimit}`}
+    ${t.budgetCap > 0 ? `· 上限 ${t.budgetCap}` : ""} · 冷却 ${t.cooldownSecs}s
+    ${t.enabled ? "· 已开启" : "· 已关闭（默认）"}
+    ${t.kind === "cron" && t.enabled && t.nextRunMs ? `· 下次 ${new Date(t.nextRunMs).toLocaleString()}（UTC 口径）` : ""}
+    ${t.lastFiredMs ? `<br/>最近触发 ${new Date(t.lastFiredMs).toLocaleString()} ${esc(t.lastResult)}` : ""}
+    <button class="aos-btn" data-auto-toggle="${t.id}:${t.enabled ? 0 : 1}">${t.enabled ? "关闭" : "开启"}</button>
+    <button class="aos-btn" data-auto-del="${t.id}">删</button></div></div>`).join("");
+  const wbRows = writebacks.map((w) => `<div class="aos-item"><div class="aos-meta">
+    <strong>${esc(w.title)}</strong>（目标「${esc(w.goalTitle)}」）
+    ${w.status === "pending" ? "· 待确认" : w.status === "approved" ? "· 已回写" : "· 已拒绝"}
+    <br/>${esc(w.preview.slice(0, 160))}<br/><span class="aos-sub">${esc(w.citation)}</span>
+    ${w.status === "pending" ? `<button class="aos-btn primary" data-wb-approve="${w.id}">确认回写</button>
+    <button class="aos-btn" data-wb-reject="${w.id}">拒绝</button>` : ""}</div></div>`).join("");
+  const tbl = (rows: Record<string, unknown>[], cols: [string, string][]) =>
+    rows.length ? `<table style="border-collapse:collapse;font-size:12px"><tr>${
+      cols.map((c) => `<th style="text-align:left;padding:2px 8px">${c[1]}</th>`).join("")}</tr>${
+      rows.slice(0, 15).map((r) => `<tr>${cols.map((c) =>
+        `<td style="padding:2px 8px">${esc(String(r[c[0]] ?? "-"))}</td>`).join("")}</tr>`).join("")}</table>`
+      : `<div class="aos-empty">暂无数据（不编造）</div>`;
+  const step = replaySteps[replayIdx];
+  return `
+  <section class="aos-card" data-aos-anchor="automation"><h3>自动化触发器（阶段5）</h3>
+    <div class="aos-sub">定时（cron，UTC 口径）/文件变化（路径指纹轮询）/目标完成 → 建目标（planned 待派发）或派发已有目标（走既有派发路径，审批不绕过）。
+    默认全部关，逐个开启；防重复（幂等键+冷却）；预算超上限拒绝并留审计。前端每分钟轮询扫描，应用未运行时不触发（定时错过重开只补一次）。</div>
+    <div class="aos-row">
+      <input class="aos-input" id="auto-name" style="width:120px" placeholder="触发器名" />
+      <select class="aos-select" id="auto-kind" style="width:auto">
+        <option value="cron">定时 cron</option><option value="file">文件变化</option>
+        <option value="goal_done">目标完成</option></select>
+      <input class="aos-input" id="auto-condition" style="flex:1;width:auto"
+        placeholder="cron 如 0 9 * * * / 文件路径 / 来源目标 id（空=任一）" /></div>
+    <div class="aos-row">
+      <select class="aos-select" id="auto-action" style="width:auto">
+        <option value="create_goal">建目标</option><option value="dispatch_goal">派发已有目标</option></select>
+      <input class="aos-input" id="auto-title" style="flex:1;width:auto" placeholder="新目标标题（建目标时）" />
+      <select class="aos-select" id="auto-target" style="width:auto">
+        <option value="">派发目标（派发时选）</option>
+        ${goals.map((g) => `<option value="${g.id}">${esc(g.title)}</option>`).join("")}</select>
+      <input class="aos-input" id="auto-budget" type="number" value="10" style="width:70px" title="建目标预算（估算）" />
+      <input class="aos-input" id="auto-cap" type="number" value="0" style="width:70px" title="预算上限（0=不限）" />
+      <input class="aos-input" id="auto-cooldown" type="number" value="300" style="width:80px" title="冷却秒" />
+      <button class="aos-btn primary" id="auto-add">新建（默认关）</button>
+      <button class="aos-btn" id="auto-scan">立即扫描</button></div>
+    <div class="aos-grid">${trigRows || `<div class="aos-empty">暂无触发器</div>`}</div>
+    ${triggerLogs.filter((l) => l.source === "automation").length
+      ? `<h3>最近触发记录</h3><div class="aos-grid">${triggerLogs
+          .filter((l) => l.source === "automation").slice(0, 8).map((l) =>
+          `<div class="aos-item"><div class="aos-meta">${l.ok ? "✓" : "✗"} ${esc(l.detail.slice(0, 140))} ${new Date(l.createdAtMs).toLocaleString()}</div></div>`).join("")}</div>` : ""}
+  </section>
+  <section class="aos-card"><h3>知识回写（待确认）</h3>
+    <div class="aos-sub">目标完成/产物生成后自动生成待回写，不自动写入；确认后才写知识库（writeback）+ 项目记忆，带来源引用；可拒绝。</div>
+    <div class="aos-row"><button class="aos-btn" id="wb-generate" ${selected ? "" : "disabled"}>为当前目标生成待回写</button></div>
+    <div class="aos-grid">${wbRows || `<div class="aos-empty">暂无待回写（目标完成并有产物后出现）</div>`}</div>
+  </section>
+  <section class="aos-card"><h3>迷你速问</h3>
+    <div class="aos-sub">${esc(quickSettings?.note ?? "默认关")}。边界：唤起的是主窗浮层（非独立迷你窗）；应用内也可按 Ctrl+Shift+Space 打开浮层。</div>
+    <div class="aos-row">
+      <label class="aos-check"><input id="quick-enabled" type="checkbox"
+        ${quickSettings?.enabled ? "checked" : ""} /> 开启全局快捷键</label>
+      <input class="aos-input" id="quick-shortcut" style="width:240px"
+        value="${esc(quickSettings?.shortcut ?? "CommandOrControl+Shift+Space")}" />
+      <button class="aos-btn" id="quick-save">保存</button>
+      <span class="aos-meta">${quickSettings?.enabled
+        ? (quickSettings.registered ? "已注册生效" : "已开启但未注册（可能被占用）") : "未开启"}</span>
+      <button class="aos-btn primary" id="quick-open">打开速问浮层</button></div>
+  </section>
+  <section class="aos-card"><h3>成本报表</h3>
+    <div class="aos-sub">${esc(costReport?.note ?? "")}</div>
+    <h3>按目标（估算）</h3>${tbl(costReport?.byGoal ?? [],
+      [["title", "目标"], ["status", "状态"], ["spent", "已消耗(估算)"], ["budgetLimit", "预算"], ["doneNodes", "完成节点"], ["nodes", "节点"], ["tokenCost", "token成本"]])}
+    <h3>按账号</h3>${tbl(costReport?.byAccount ?? [],
+      [["providerId", "平台"], ["accountUuid", "账号"], ["doneNodes", "完成"], ["nodes", "节点"], ["cost", "成本"]])}
+    <h3>按日（token 用量）</h3>${tbl(costReport?.byDay ?? [],
+      [["day", "日期"], ["cost", "成本"], ["calls", "调用"]])}
+    <h3>按周（token 用量）</h3>${tbl(costReport?.byWeek ?? [],
+      [["week", "周（周一起）"], ["cost", "成本"], ["calls", "调用"]])}
+  </section>
+  <section class="aos-card"><h3>运行回放（事件账本）</h3>
+    <div class="aos-sub">选当前目标后按事件时间序重演：播放/步进查看每步目标状态与节点开始/完成/失败累计。</div>
+    <div class="aos-row">
+      <button class="aos-btn" id="replay-load" ${selected ? "" : "disabled"}>加载当前目标回放</button>
+      <button class="aos-btn" id="replay-prev" ${replaySteps.length ? "" : "disabled"}>上一步</button>
+      <button class="aos-btn" id="replay-next" ${replaySteps.length ? "" : "disabled"}>下一步</button>
+      <button class="aos-btn" id="replay-play" ${replaySteps.length ? "" : "disabled"}>${replayTimer ? "暂停" : "播放"}</button>
+      <span class="aos-meta">${replaySteps.length ? `第 ${replayIdx + 1}/${replaySteps.length} 步` : "未加载"}</span></div>
+    ${step ? `<div class="aos-item"><div class="aos-meta">
+      #${step.seq} ${esc(step.kind)} · ${new Date(step.createdAtMs).toLocaleString()}
+      · 目标状态 ${esc(step.goalStatus)} · 开始 ${step.started} / 完成 ${step.done} / 失败 ${step.failed}
+      <br/>${esc(step.payload.slice(0, 240))}</div></div>
+      <div class="aos-grid" style="max-height:180px;overflow:auto">${replaySteps.map((st, i) =>
+        `<div class="aos-item" ${i === replayIdx ? 'style="outline:1px solid #2dd4bf"' : ""}>
+         <div class="aos-meta">#${st.seq} ${esc(st.kind)} ${esc(st.payload.slice(0, 80))}</div></div>`).join("")}</div>`
+      : `<div class="aos-empty">暂无回放数据</div>`}
+    ${stage5Out ? `<div class="aos-msg">${esc(stage5Out)}</div>` : ""}
+  </section>`;
+}
+
 function panelHtml(): string {
   const goalRows = goals.map((g) =>
     `<div class="aos-item ${g.id === selected ? "active" : ""}">
@@ -2121,6 +2257,7 @@ function panelHtml(): string {
       ${triggerLogs.length ? `<h3>触发日志</h3><div class="aos-grid">${triggerLogs.map((l) =>
         `<div class="aos-item"><div class="aos-meta">${l.ok ? "✓" : "✗ 失败"} ${esc(l.source)} ${esc(l.detail.slice(0, 120))} ${new Date(l.createdAtMs).toLocaleString()}</div></div>`).join("")}</div>` : ""}
     </section>
+    ${stage5Html()}
     <section class="aos-card"><h3>MCP 双向</h3>
       <div class="aos-sub">出站：把目标/画布发布为 MCP 工具（tools/list），经本地监听 POST /mcp 提供，开关+token（只存哈希，生成时仅显示一次；需在下方 Webhook 卡片启动监听）。
       入站：登记外部 MCP server，画布「MCP工具」节点或此处手动调用（HTTP JSON-RPC，超时/审计，失败明确报错）。</div>
@@ -11560,11 +11697,182 @@ function startSchedulePoller(): void {
           return refresh();
         }
       }).catch(() => {});
+    // 阶段5 自动化触发扫描（同节奏）；派发动作走既有 dispatchGoal
+    void invoke<{ triggerName: string; action: string; goalId: string;
+      detail: string; ok: boolean }[]>("agentos_auto_scan")
+      .then(async (fired) => {
+        if (!fired.length) return;
+        message = `自动化触发 ${fired.length} 次：${fired.map(
+          (f) => `${f.triggerName} ${f.detail}`).join("；")}`;
+        for (const f of fired) {
+          if (f.ok && f.action === "dispatch_goal" && f.goalId) {
+            const acc = pool.find((a) => a.enabled);
+            const prov = (document.getElementById("agentos-provider") as HTMLInputElement)?.value.trim();
+            const uuid = (document.getElementById("agentos-account") as HTMLInputElement)?.value.trim();
+            const p = acc?.providerId || prov, u = acc?.accountUuid || uuid;
+            if (p && u) {
+              await dispatchGoal(f.goalId, p, u).catch((e) => {
+                message = `触发派发失败：${String(e)}`;
+              });
+            } else {
+              message = "触发器请求派发，但账号池为空且未填派发账号，已跳过（目标保持待派发）";
+            }
+          }
+        }
+        return refresh();
+      }).catch(() => {});
   };
   poll();
   setInterval(poll, 60_000);
 }
 startSchedulePoller();
+
+// 阶段5 交互：触发器/回写/速问/回放
+document.addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  const val = (id: string) =>
+    (document.getElementById(id) as HTMLInputElement)?.value.trim() ?? "";
+  const done = (m: string) => { stage5Out = m; message = m; return refresh(); };
+  const fail = (e: unknown) => { stage5Out = String(e); message = String(e); void refresh(); };
+  if (t.id === "auto-add") {
+    void invoke("agentos_auto_trigger_save", { trigger: {
+      id: "", name: val("auto-name"), kind: val("auto-kind"),
+      condition: val("auto-condition"), action: val("auto-action"),
+      actionTitle: val("auto-title"), actionInput: "", template: "peer",
+      budgetLimit: Number(val("auto-budget")) || 0,
+      budgetCap: Number(val("auto-cap")) || 0,
+      targetGoalId: val("auto-target"),
+      cooldownSecs: Number(val("auto-cooldown")) || 0,
+      enabled: false, nextRunMs: 0, lastFiredMs: 0, lastResult: "",
+    } }).then(() => done("触发器已新建（默认关，在列表开启）")).catch(fail);
+  }
+  if (t.id === "auto-scan") {
+    void invoke<{ triggerName: string; detail: string }[]>("agentos_auto_scan")
+      .then((f) => done(f.length
+        ? `扫描触发 ${f.length} 次：${f.map((x) => `${x.triggerName} ${x.detail}`).join("；")}`
+        : "扫描完成：无触发（未开启/未到期/无变化）")).catch(fail);
+  }
+  if (t.dataset.autoToggle) {
+    const [id, on] = t.dataset.autoToggle.split(":");
+    void invoke("agentos_auto_trigger_toggle", { id, enabled: on === "1" })
+      .then(() => done(on === "1" ? "触发器已开启" : "触发器已关闭")).catch(fail);
+  }
+  if (t.dataset.autoDel) {
+    void invoke("agentos_auto_trigger_delete", { id: t.dataset.autoDel })
+      .then(() => done("触发器已删除")).catch(fail);
+  }
+  if (t.id === "wb-generate" && selected) {
+    void invoke<number>("agentos_writeback_generate", { goalId: selected })
+      .then((n) => done(n ? `已生成 ${n} 条待回写` : "无新待回写（已生成或无产物）"))
+      .catch(fail);
+  }
+  if (t.dataset.wbApprove) {
+    void invoke<string>("agentos_writeback_decide",
+      { id: t.dataset.wbApprove, approved: true }).then(done).catch(fail);
+  }
+  if (t.dataset.wbReject) {
+    void invoke<string>("agentos_writeback_decide",
+      { id: t.dataset.wbReject, approved: false }).then(done).catch(fail);
+  }
+  if (t.id === "quick-save") {
+    const enabled = (document.getElementById("quick-enabled") as HTMLInputElement)?.checked ?? false;
+    void invoke<{ registered: boolean }>("agentos_quick_set",
+      { enabled, shortcut: val("quick-shortcut") })
+      .then((q) => done(enabled
+        ? (q.registered ? "速问全局快捷键已开启并注册" : "速问已开启但注册未生效")
+        : "速问全局快捷键已关闭")).catch(fail);
+  }
+  if (t.id === "quick-open") openQuickAsk();
+  if (t.id === "replay-load" && selected) {
+    void invoke<ReplayStep[]>("agentos_replay_timeline", { goalId: selected })
+      .then((steps) => { replaySteps = steps; replayIdx = 0;
+        return done(steps.length ? `回放已加载 ${steps.length} 步` : "该目标暂无事件"); })
+      .catch(fail);
+  }
+  if (t.id === "replay-prev") {
+    replayIdx = Math.max(0, replayIdx - 1); void refresh();
+  }
+  if (t.id === "replay-next") {
+    replayIdx = Math.min(replaySteps.length - 1, replayIdx + 1); void refresh();
+  }
+  if (t.id === "replay-play") {
+    if (replayTimer) { clearInterval(replayTimer); replayTimer = null; }
+    else {
+      replayTimer = setInterval(() => {
+        if (replayIdx >= replaySteps.length - 1) {
+          if (replayTimer) clearInterval(replayTimer);
+          replayTimer = null;
+        } else replayIdx += 1;
+        const el = document.getElementById("agentos-panel");
+        if (el) el.innerHTML = panelHtml();
+      }, 900);
+    }
+    void refresh();
+  }
+});
+
+// 迷你速问浮层（主窗内；全局快捷键 emit 或 Ctrl+Shift+Space 唤起）
+function openQuickAsk(): void {
+  document.getElementById("agentos-quick-overlay")?.remove();
+  const overlay = document.createElement("div");
+  overlay.id = "agentos-quick-overlay";
+  overlay.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);" +
+    "z-index:9999;display:flex;align-items:flex-start;justify-content:center;padding-top:12vh";
+  overlay.innerHTML = `<div style="background:var(--aos-bg,#111827);color:inherit;
+    border:1px solid #374151;border-radius:12px;padding:16px;width:min(560px,92vw)">
+    <h3 style="margin:0 0 8px">迷你速问</h3>
+    <div class="aos-sub">快速建目标进总控；勾选立即派发则用账号池第一个启用账号走既有派发路径。</div>
+    <input class="aos-input" id="quick-title" style="width:100%" placeholder="想问/想做的事，如：分析储能行业机会" />
+    <div class="aos-row" style="margin-top:8px">
+      <input class="aos-input" id="quick-budget" type="number" value="10" style="width:80px" title="预算（估算）" />
+      <label class="aos-check"><input id="quick-dispatch" type="checkbox" /> 立即派发</label>
+      <button class="aos-btn primary" id="quick-submit">建目标</button>
+      <button class="aos-btn" id="quick-close">关闭（Esc）</button></div>
+    <div class="aos-meta" id="quick-msg"></div></div>`;
+  document.body.appendChild(overlay);
+  const input = overlay.querySelector<HTMLInputElement>("#quick-title");
+  input?.focus();
+  const close = () => overlay.remove();
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
+  overlay.querySelector("#quick-close")?.addEventListener("click", close);
+  const submit = async () => {
+    const title = input?.value.trim() ?? "";
+    const budget = Number(overlay.querySelector<HTMLInputElement>("#quick-budget")?.value) || 10;
+    const dispatch = overlay.querySelector<HTMLInputElement>("#quick-dispatch")?.checked ?? false;
+    const msg = overlay.querySelector("#quick-msg");
+    try {
+      const r = await invoke<{ goalId: string }>("agentos_quick_ask",
+        { title, budgetLimit: budget });
+      selected = r.goalId;
+      if (dispatch) {
+        const acc = pool.find((a) => a.enabled);
+        if (!acc) throw new Error("目标已建，但账号池无启用账号，未派发");
+        close();
+        message = "速问目标已建，正在派发…";
+        await dispatchGoal(r.goalId, acc.providerId, acc.accountUuid);
+      } else {
+        close();
+        message = "速问目标已建（planned，待派发）";
+      }
+      await refresh();
+    } catch (e) {
+      if (msg) msg.textContent = String(e);
+    }
+  };
+  overlay.querySelector("#quick-submit")?.addEventListener("click", () => void submit());
+  input?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void submit();
+    if (e.key === "Escape") close();
+  });
+}
+void listen("agentos-quick-ask", () => openQuickAsk()).catch(() => {});
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === "Space") {
+    e.preventDefault();
+    openQuickAsk();
+  }
+});
+
 
 // 第六轮：A2A 双向 + AG-UI 事件流
 document.addEventListener("click", (ev) => {
