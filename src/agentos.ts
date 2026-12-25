@@ -10737,7 +10737,7 @@ export function renderAgentosTab(view?: AgentosPanelView): string {
 }
 
 
-type SnapMsg = { role: string; content: string; status: string; createdAtMs: number };
+type SnapMsg = { role: string; content: string; status: string; createdAtMs: number; error?: string | null };
 type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[] };
 
 async function waitReply(providerId: string, uuid: string, sinceMs: number,
@@ -10753,10 +10753,14 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number,
     const snap = await invoke<Snap>("get_manager_state").catch(() => null);
     const chat = snap?.cueDirectChats?.find(
       (c) => (c.providerId ?? "") === providerId && c.accountUuid === uuid);
-    const msg = chat?.messages.filter(
-      (m) => m.role === "assistant" && m.createdAtMs >= sinceMs && m.content.trim())
-      .pop();
-    if (msg && !["streaming", "pending", "sending"].includes(msg.status)) return msg.content;
+    const since = chat?.messages.filter(
+      (m) => m.role === "assistant" && m.createdAtMs >= sinceMs) ?? [];
+    const failed = since.filter((m) => ["error", "needs_auth"].includes(m.status)).pop();
+    if (failed) {
+      throw new Error(`account_error:账号派发失败：${failed.error || failed.content || failed.status}`);
+    }
+    const msg = since.filter((m) => m.content.trim()).pop();
+    if (msg && !["streaming", "pending", "sending", "queued", "waiting_approval"].includes(msg.status)) return msg.content;
     if (msg && msg.content !== lastContent) {
       lastContent = msg.content;
       lastChange = Date.now();

@@ -24,7 +24,7 @@ type HomeOverview = {
 type Account = { providerId: string; uuid: string; alias: string; authState: string };
 type GoalNode = { id: string; title: string; kind: string; status: string; output?: string };
 type Acceptance = { goalId: string; rows: { criterion: string; evidence: string; status: string }[] };
-type SnapMsg = { role: string; content: string; status: string; createdAtMs: number };
+type SnapMsg = { role: string; content: string; status: string; createdAtMs: number; error?: string | null };
 type Snap = {
   accounts?: Account[];
   cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[];
@@ -51,6 +51,7 @@ let accountKey = ""; // `${providerId}|${uuid}`
 let subtopicsText = "";
 let subtopicsSource: "" | "commander" | "default" = "";
 let planning = false;
+let planningSecs = 0;
 let creating = false;
 let dispatchingGoalId = "";
 let pendingPlan: { goal: HomeGoal; nodes: GoalNode[]; approvalNodeId: string; dispatched: boolean } | null = null;
@@ -273,7 +274,7 @@ function composerHtml(): string {
       ${budgetNum > 0 && budgetNum < est.total ? `<span class="home-warn">预算上限 ${budgetNum} 低于预估 ${est.total}，可能中途熔断</span>` : ""}
     </div>
     <div class="aos-row">
-      <button class="aos-btn" id="home-plan" type="button" ${planning ? "disabled" : ""}>${planning ? "指挥官拆解中…（等待账号回复）" : "指挥官拆子题"}</button>
+      <button class="aos-btn" id="home-plan" type="button" ${planning ? "disabled" : ""}>${planning ? `指挥官拆解中…已等待 ${planningSecs} 秒（最长 180 秒）` : "指挥官拆子题"}</button>
       <span class="aos-meta">${accounts.length ? "用所选账号拆解主题，子题可再编辑" : "无账号时将填入默认角度清单（未用指挥官）"}</span>
     </div>
     <label class="home-field"><span>子题清单（每行一个，最多 12 个，可编辑）${subtopicsSource === "commander" ? " · 来自指挥官" : subtopicsSource === "default" ? " · 默认角度（未用指挥官）" : ""}</span>
@@ -488,11 +489,18 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number): Pro
     const snap = await invoke<Snap>("get_manager_state").catch(() => null);
     const chat = snap?.cueDirectChats?.find(
       (c) => (c.providerId ?? "") === providerId && c.accountUuid === uuid);
-    const msg = chat?.messages.filter(
-      (m) => m.role === "assistant" && m.createdAtMs >= sinceMs && m.content.trim()).pop();
-    if (msg && !["streaming", "pending", "sending"].includes(msg.status)) return msg.content;
-    if ((Date.now() - started) / 1000 >= 360) {
-      throw new Error("等待指挥官账号回复超时（360 秒），可重试或手写子题");
+    const since = chat?.messages.filter(
+      (m) => m.role === "assistant" && m.createdAtMs >= sinceMs) ?? [];
+    const failed = since.filter((m) => ["error", "needs_auth"].includes(m.status)).pop();
+    if (failed) {
+      throw new Error(`指挥官账号派发失败：${failed.error || failed.content || failed.status}。可重试，或直接手写子题`);
+    }
+    const msg = since.filter((m) => m.content.trim()).pop();
+    if (msg && !["streaming", "pending", "sending", "queued", "waiting_approval"].includes(msg.status)) return msg.content;
+    planningSecs = Math.floor((Date.now() - started) / 1000);
+    paint();
+    if (planningSecs >= 180) {
+      throw new Error("等待指挥官账号回复超时（180 秒），账号可能未真正派发或协议无响应。可重试，或直接手写子题");
     }
   }
 }
@@ -509,7 +517,7 @@ async function planWithCommander(): Promise<void> {
     paint();
     return;
   }
-  planning = true; paint();
+  planning = true; planningSecs = 0; paint();
   try {
     const prompt = await invoke<string>("agentos_plan_prompt", { title: t, input: t });
     const since = Date.now();

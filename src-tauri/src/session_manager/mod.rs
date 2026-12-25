@@ -3127,16 +3127,45 @@ impl SessionManager {
         let locked = self.inner.lock().await;
         locked.store.settings.global_shortcut.clone()
       };
-      let shortcut_res = Self::apply_global_shortcut_on(app, &initial_shortcut).await;
+      let mut shortcut_res = Self::apply_global_shortcut_on(app, &initial_shortcut).await;
+      // 快捷键被其他应用占用（如原版叠号同组合）时自动换备用组合，
+      // 不常驻报错；换成功后更新设置并一次性明示。
+      let mut fallback_used: Option<String> = None;
+      if shortcut_res.is_err() && !initial_shortcut.trim().is_empty() {
+        for cand in [
+          "CommandOrControl+Shift+Alt+M",
+          "CommandOrControl+Alt+M",
+          "CommandOrControl+Shift+J",
+        ] {
+          if cand == initial_shortcut.trim() { continue; }
+          if let Ok(active) = Self::apply_global_shortcut_on(app, cand).await {
+            if active {
+              fallback_used = Some(cand.to_string());
+              shortcut_res = Ok(true);
+              break;
+            }
+          }
+        }
+      }
       let mut locked = self.inner.lock().await;
       match shortcut_res {
         Ok(active) => {
           locked.global_shortcut_active = active;
           locked.global_shortcut_error = None;
+          if let Some(cand) = fallback_used {
+            locked.notice = Some(format!(
+              "全局快捷键 {initial_shortcut} 已被其他应用占用，已自动改用 {cand}（可在设置中修改）"
+            ));
+            locked.store.settings.global_shortcut = cand;
+            let _ = locked.persist_metadata();
+          }
         }
         Err(err) => {
+          // 全部备用也失败：只在设置页提示，不设常驻报错条
           locked.global_shortcut_active = false;
-          locked.global_shortcut_error = Some(err);
+          locked.global_shortcut_error = Some(format!(
+            "{err}；备用组合也不可用，可在设置中改快捷键或留空禁用"
+          ));
         }
       }
       drop(locked);
