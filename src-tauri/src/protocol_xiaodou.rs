@@ -521,7 +521,7 @@ async fn pull_recent_conv(
       .or_else(|| val.get("message"))
       .and_then(|v| v.as_str())
       .unwrap_or("拉取会话失败");
-    return ProtocolOutcome::FallbackWebView(format!("小豆会话接口异常 ({status_code}): {msg}"));
+    return ProtocolOutcome::FallbackWebView(format!("小豆会话接口异常 ({status_code}): {}", explain_xiaodou_error(msg)));
   }
 
   let messages = val
@@ -1622,6 +1622,26 @@ pub fn xiaodou_captcha_hint(code: i64) -> Option<String> {
     Some(format!("小豆触发人机验证({code}),请切换到网页隔离模式完成滑块验证后重试"))
   } else { None }
 }
+/// 服务端英文错误转可理解中文 + 处理建议（保留原文供排查）。
+/// 「Ineligible user」无官方释义：网页手动聊天正常而协议派发被拒时，
+/// 多为服务端判定该账号当前不具备协议接口资格（登录态/区域/账号状态），
+/// 不做风控绕过，引导切网页、换账号或重新登录后重试。
+pub fn explain_xiaodou_error(raw: &str) -> String {
+  let lower = raw.to_ascii_lowercase();
+  if lower.contains("ineligible") {
+    return format!("小豆服务端拒绝协议派发：该账号当前不具备协议接口使用资格（可能与登录态、区域或账号状态有关，网页手动聊天不受影响）。处理：切换网页隔离模式手动使用，或换一个账号派发，或重新登录该账号后再试。（服务端原文：{raw}）");
+  }
+  if lower.contains("region") || lower.contains("not available in your") {
+    return format!("小豆服务端提示区域限制：当前网络区域不可用。请切换网页模式确认，或换账号/网络后重试。（服务端原文：{raw}）");
+  }
+  if lower.contains("rate limit") || lower.contains("too many") || lower.contains("quota") {
+    return format!("小豆服务端限流或额度不足：请稍后重试，或换账号派发。（服务端原文：{raw}）");
+  }
+  if lower.contains("unauthorized") || lower.contains("login") || lower.contains("session") {
+    return format!("小豆登录态可能已失效：请重新登录该账号，或切换网页模式确认登录状态。（服务端原文：{raw}）");
+  }
+  raw.to_string()
+}
 fn xiaodou_captcha_hint_in_text(text: &str) -> Option<String> {
   [710022004i64, 710022002, 710022001].into_iter()
     .find(|c| text.contains(&c.to_string()))
@@ -1831,7 +1851,7 @@ pub async fn send_and_stream_reply_in_channel(
     }
     return ProtocolOutcome::FallbackWebView(format!(
       "小豆对话请求异常 (HTTP {status}): {}",
-      err_body.chars().take(180).collect::<String>()
+      explain_xiaodou_error(&err_body.chars().take(180).collect::<String>())
     ));
   }
 
@@ -1919,7 +1939,7 @@ pub async fn send_and_stream_reply_in_channel(
       if let Some(hint) = xiaodou_captcha_hint_in_text(err_msg) {
         return ProtocolOutcome::FallbackWebView(hint);
       }
-      return ProtocolOutcome::FallbackWebView(err_msg.clone());
+      return ProtocolOutcome::FallbackWebView(explain_xiaodou_error(err_msg));
     }
   }
 
@@ -2817,6 +2837,11 @@ mod tests {
     assert!(xiaodou_captcha_hint(710022004).unwrap().contains("网页隔离模式"));
     assert!(xiaodou_captcha_hint(710012001).is_none());
     assert!(xiaodou_captcha_hint_in_text("{\"error_code\":710022004}").is_some());
+    let explained = explain_xiaodou_error("Ineligible user");
+    assert!(explained.contains("不具备协议接口使用资格"));
+    assert!(explained.contains("切换网页隔离模式"));
+    assert!(explained.contains("Ineligible user"));
+    assert_eq!(explain_xiaodou_error("未知错误"), "未知错误");
   }
 
   #[test]

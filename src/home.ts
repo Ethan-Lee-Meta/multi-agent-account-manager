@@ -54,7 +54,7 @@ let planning = false;
 let planningSecs = 0;
 let creating = false;
 let dispatchingGoalId = "";
-let pendingPlan: { goal: HomeGoal; nodes: GoalNode[]; approvalNodeId: string; dispatched: boolean } | null = null;
+let pendingPlan: { goal: HomeGoal; nodes: GoalNode[]; approvalNodeId: string; dispatched: boolean; dispatchAccount?: string } | null = null;
 
 // Goal 详情展开
 let expandedGoalId = "";
@@ -148,6 +148,20 @@ async function refresh(): Promise<void> {
         detail: wd.map((h) => `${h.goalTitle}「${h.title}」${h.note}`).join("；"),
       }).catch(() => {});
     }
+    // 计划卡节点实时同步：派发中/已派发时拉最新节点与目标状态，
+    // 避免卡片停在创建快照（节点已 running 仍显示待处理、标题仍待确认）
+    if (pendingPlan) {
+      const plan = pendingPlan;
+      const [nodes, goals] = await Promise.allSettled([
+        invoke<GoalNode[]>("agentos_list_nodes", { goalId: plan.goal.id }),
+        invoke<HomeGoal[]>("agentos_list_goals"),
+      ]);
+      if (nodes.status === "fulfilled" && pendingPlan === plan) plan.nodes = nodes.value;
+      if (goals.status === "fulfilled" && pendingPlan === plan) {
+        const g = goals.value.find((x) => x.id === plan.goal.id);
+        if (g) plan.goal = g;
+      }
+    }
     loadError = errors.join("；");
   } finally {
     refreshing = false;
@@ -159,7 +173,7 @@ async function refresh(): Promise<void> {
 setInterval(() => {
   if (!document.getElementById("home-panel")) return;
   if (dispatchingGoalId || (overview?.runningNodes.length ?? 0) > 0) void refresh();
-}, 8000);
+}, 3000);
 
 export function renderHomeTab(): string {
   void refresh();
@@ -294,10 +308,18 @@ function pendingPlanHtml(): string {
   if (!pendingPlan) return "";
   const { goal, nodes, approvalNodeId, dispatched } = pendingPlan;
   const acc = selectedAccount();
+  const dispatching = dispatchingGoalId === goal.id;
+  const running = nodes.filter((n) => n.status === "running").length;
+  const done = nodes.filter((n) => ["done", "completed", "skipped", "compensated"].includes(n.status)).length;
+  const failed = nodes.filter((n) => n.status === "failed").length;
+  const phase = dispatching ? "已批准 · 派发中" : dispatched ? "已批准 · 已派发" : "待确认计划";
   return `<section class="aos-card home-plan-card">
-    <h3>待确认计划：${esc(goal.title)}</h3>
+    <h3>${phase}：${esc(goal.title)}</h3>
     <div class="aos-meta">状态 ${esc(statusLabel(goal.status))} · 预算上限 ${goal.budgetLimit} · 共 ${nodes.length} 个节点
       ${approvalNodeId ? "" : " · 未找到 approval 节点，批准时将直接派发"}</div>
+    ${dispatching || dispatched ? `<div class="aos-msg">${dispatching
+      ? `正在派发${pendingPlan.dispatchAccount ? `（账号 ${esc(pendingPlan.dispatchAccount)}）` : ""}：运行中节点 ${running} 个、已完成 ${done} 个${failed ? `、失败 ${failed} 个` : ""}，等待账号回复回填（每 3 秒自动刷新）。`
+      : `派发流程已结束：已完成 ${done}/${nodes.length} 个节点${failed ? `，失败 ${failed} 个（见下方目标卡）` : ""}。`}</div>` : ""}
     <div class="aos-grid">
       ${nodes.map((n) => `<div class="aos-item"><span class="aos-title">${esc(n.title)}</span>
         <span class="aos-meta">${esc(n.kind)} · ${esc(statusLabel(n.status))}</span></div>`).join("")
@@ -579,7 +601,9 @@ async function approveAndDispatch(): Promise<void> {
   const acc = selectedAccount();
   if (!acc) { actionError = "请先选择派发账号再批准派发"; paint(); return; }
   const { goal, approvalNodeId } = pendingPlan;
+  pendingPlan.dispatchAccount = `${acc.providerId} · ${acc.alias || acc.uuid.slice(0, 8)}`;
   dispatchingGoalId = goal.id; paint();
+  void refresh(); // 立即拉一次节点状态，计划卡马上显示运行中节点
   try {
     if (approvalNodeId) {
       await invoke("agentos_approve_node", { nodeId: approvalNodeId, approved: true });
