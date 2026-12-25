@@ -592,7 +592,7 @@ pub fn extract_citations(text: &str) -> Vec<String> {
   out
 }
 
-fn goal_report_text(s: &Store, goal_id: &str) -> Result<(String, String, String), String> {
+fn goal_report_text(s: &Store, goal_id: &str) -> Result<(String, String, String, String), String> {
   let goal = s.conn.query_row(
     "SELECT id,title,input,template,status,budget_limit,budget_spent,created_at_ms FROM goals WHERE id=?1",
     params![goal_id],
@@ -609,7 +609,7 @@ fn goal_report_text(s: &Store, goal_id: &str) -> Result<(String, String, String)
     .find(|n| n.status == "done" && (n.title.contains("报告") || n.kind.contains("report")))
     .or_else(|| nodes.iter().rev().find(|n| n.status == "done"))
     .map(|n| n.id.clone()).unwrap_or_default();
-  Ok((goal.title, report, src_node))
+  Ok((goal.title, report, src_node, goal.template))
 }
 
 /// 研究报告/目标产物进项目：board_id 为空时按目标标题找或建项目。
@@ -619,7 +619,13 @@ pub fn agentos_project_artifact_save(app: AppHandle, board_id: String,
   goal_id: String) -> Result<serde_json::Value, String> {
   with_store(&app, |s| {
     ensure_tables(s)?;
-    let (title, report, src_node) = goal_report_text(s, &goal_id)?;
+    let (title, report, src_node, template) = goal_report_text(s, &goal_id)?;
+    // 产物命名/提示按目标类型，不把带货等目标误报为研究报告（Build #17）
+    let (suffix, done_note) = match template.as_str() {
+      "research" => ("研究报告", "研究报告产物已进项目"),
+      "commerce_video" => ("带货视频产物", "带货视频产物已进项目"),
+      _ => ("目标产物", "目标产物已进项目"),
+    };
     let citations = extract_citations(&report);
     let bid = if !board_id.trim().is_empty() {
       board_id.trim().to_string()
@@ -647,7 +653,7 @@ pub fn agentos_project_artifact_save(app: AppHandle, board_id: String,
         snapshot(s, &id, "before_artifact_update")?;
         s.conn.execute(
           "UPDATE board_items SET title=?1, content=?2, source_node_id=?3, citations=?4, updated_at_ms=?5 WHERE id=?6",
-          params![format!("{title}（研究报告）"), report, src_node, cites_json, now_ms(), id],
+          params![format!("{title}（{suffix}）"), report, src_node, cites_json, now_ms(), id],
         ).map_err(|e| e.to_string())?;
         snapshot(s, &id, "artifact_updated")?;
         (id, "产物已更新进项目（旧版留版本可 Diff/找回）".to_string())
@@ -657,17 +663,17 @@ pub fn agentos_project_artifact_save(app: AppHandle, board_id: String,
         s.conn.execute(
           "INSERT INTO board_items(id,board_id,kind,title,url,content,grp,favorite,archived,sort_key,created_at_ms,updated_at_ms,source_goal_id,source_node_id,citations) \
            VALUES(?1,?2,'work',?3,'',?4,'产物',0,0,?5,?5,?5,?6,?7,?8)",
-          params![id, bid, format!("{title}（研究报告）"), report, now_ms(),
+          params![id, bid, format!("{title}（{suffix}）"), report, now_ms(),
             goal_id, src_node, cites_json],
         ).map_err(|e| e.to_string())?;
         snapshot(s, &id, "artifact_created")?;
-        (id, "研究报告产物已进项目".to_string())
+        (id, done_note.to_string())
       }
     };
     touch_board(s, &bid);
     Ok(serde_json::json!({ "boardId": bid, "itemId": item_id,
       "citations": citations, "sourceNodeId": src_node,
-      "note": format!("{note}：引用链接 {} 个", citations.len()) }))
+      "note": format!("{note}：链接 {} 个", citations.len()) }))
   })
 }
 

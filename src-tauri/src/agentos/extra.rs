@@ -430,6 +430,22 @@ pub struct DispatchItem {
   pub prompt: String,
   /// classify/extract 节点的 config JSON（account 模式校验回复用）。
   pub config: String,
+  /// 真实媒体生成节点：""=文本 / "image" / "video"。前端据此走媒体
+  /// 回填校验（回复无图片/视频链接或附件时节点明确失败，不假装完成）。
+  pub media_kind: String,
+}
+
+/// 节点是否真实媒体生成（纯逻辑）：新模板 kind=media_image/media_video；
+/// 旧带货目标（Build #17 前创建，kind=task）按模板+标题识别，同样走媒体路径。
+pub fn media_kind_for(template: &str, kind: &str, title: &str) -> &'static str {
+  match kind {
+    "media_image" => "image",
+    "media_video" => "video",
+    _ if template == "commerce_video"
+      && (title.contains("关键帧出图") || title.contains("素材/关键帧")) => "image",
+    _ if template == "commerce_video" && title.contains("图生视频") => "video",
+    _ => "",
+  }
 }
 
 /// advance + 组装派发 prompt（上游 output + 知识库引用）。
@@ -446,6 +462,10 @@ pub async fn agentos_dispatch_plan(
     super::round16::error_budget_freeze_enforce(s)
   })?;
   let dispatched = super::agentos_advance(app.clone(), goal_id.clone())?;
+  let goal_template: String = with_store(&app, |s| {
+    Ok(s.conn.query_row("SELECT template FROM goals WHERE id=?1",
+      params![goal_id], |r| r.get::<_, String>(0)).unwrap_or_default())
+  })?;
   let mut items = vec![];
   for node in dispatched {
     // classify/extract 目标节点：规则模式后端确定性求值（不派账号），
@@ -567,7 +587,9 @@ pub async fn agentos_dispatch_plan(
       super::round14::transcript_append_in_store(
         s, &goal_id, &node.id, "user", &node_prompt).map(|_| ())
     });
+    let media_kind = media_kind_for(&goal_template, &node.kind, &node.title);
     items.push(DispatchItem {
+      media_kind: media_kind.to_string(),
       node_id: node.id,
       title: node.title,
       kind: node.kind,
@@ -585,8 +607,19 @@ pub async fn agentos_dispatch_plan(
             super::round10::spec_anchor_context(s, &goal_id),
             super::round10::magentic_context(s, &goal_id)))
         }).unwrap_or_default();
+        let media_instruction = match media_kind {
+          "image" => "\n\n【媒体生成】请直接生成图片（不要只给提示词或文字描述），\
+                      生成后给出图片链接或以图片附件返回；每镜头至少 2 张候选。",
+          "video" => "\n\n【媒体生成】请用上游选定关键帧直接生成视频\
+                      （不要只给提示词或分镜文字），生成后给出视频链接或以视频附件返回。",
+          _ => "",
+        };
+        let commerce_constraint = if goal_template == "commerce_video" {
+          format!("\n\n{}", super::patterns::COMMERCE_NO_FABRICATION)
+        } else { String::new() };
         super::canvas::substitute_vars(
-          &format!("{}{}{}{}", anchors, node_prompt, upstream, kb), &vars)
+          &format!("{}{}{}{}{}{}", anchors, node_prompt, upstream, kb,
+                   media_instruction, commerce_constraint), &vars)
       },
     });
   }
@@ -995,6 +1028,18 @@ pub fn agentos_decrypt_restore(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn media_kind_for_new_and_legacy_commerce_nodes() {
+    assert_eq!(media_kind_for("commerce_video", "media_image", "素材/关键帧出图"), "image");
+    assert_eq!(media_kind_for("commerce_video", "media_video", "图生视频"), "video");
+    // 旧目标 kind=task 按标题识别
+    assert_eq!(media_kind_for("commerce_video", "task", "素材/关键帧出图"), "image");
+    assert_eq!(media_kind_for("commerce_video", "task", "图生视频"), "video");
+    assert_eq!(media_kind_for("commerce_video", "task", "带货剧本"), "");
+    assert_eq!(media_kind_for("research", "task", "图生视频"), "");
+    assert_eq!(media_kind_for("peer", "task", "执行分析"), "");
+  }
 
   #[test]
   fn cosine_vec_works() {

@@ -5,10 +5,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { dispatchGoal } from "./agentos";
 
 type HomeGoal = {
-  id: string; title: string; status: string;
+  id: string; title: string; status: string; template?: string;
   budgetLimit: number; budgetSpent: number; createdAtMs: number;
 };
-type PendingApproval = { goalId: string; goalTitle: string; nodeId: string; title: string };
+type PendingApproval = { goalId: string; goalTitle: string; nodeId: string;
+  title: string; template?: string; content?: string; mediaUrls?: string[] };
 type RunningNode = { goalId: string; goalTitle: string; nodeId: string; title: string; status: string };
 type Safety = { autoApprove: boolean; autoSwitch: boolean };
 type GovPolicy = { nodeTimeoutSecs: number; maxRetriesCap: number;
@@ -23,8 +24,11 @@ type HomeOverview = {
 };
 type Account = { providerId: string; uuid: string; alias: string; authState: string };
 type GoalNode = { id: string; title: string; kind: string; status: string; output?: string };
-type Acceptance = { goalId: string; rows: { criterion: string; evidence: string; status: string }[] };
-type SnapMsg = { role: string; content: string; status: string; createdAtMs: number; error?: string | null };
+type Acceptance = { goalId: string; template?: string;
+  rows: { criterion: string; evidence: string; status: string }[] };
+type SnapMsg = { role: string; content: string; status: string; createdAtMs: number;
+  error?: string | null;
+  media?: { kind: string; url: string }[] };
 type Snap = {
   accounts?: Account[];
   cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[];
@@ -80,6 +84,10 @@ const STATUS_LABEL: Record<string, string> = {
 function statusLabel(s: string): string { return STATUS_LABEL[s] ?? s; }
 function authLabel(s: string): string {
   return s === "authenticated" ? "在线" : s === "logged_out" ? "未登录" : "状态未知";
+}
+function templateLabel(t?: string): string {
+  return t === "commerce_video" ? "带货视频"
+    : t === "research" ? "研究报告" : t ? t : "目标";
 }
 function isTerminal(status: string): boolean {
   return ["done", "completed", "failed", "cancelled", "canceled", "rejected"].includes(status);
@@ -172,7 +180,11 @@ async function refresh(): Promise<void> {
 // 运行中有节点/派发时定时刷新（仅首页可见时），paint 保留输入焦点
 setInterval(() => {
   if (!document.getElementById("home-panel")) return;
-  if (dispatchingGoalId || (overview?.runningNodes.length ?? 0) > 0) void refresh();
+  if (dispatchingGoalId || (overview?.runningNodes.length ?? 0) > 0
+    || (overview?.pendingApprovals.length ?? 0) > 0
+    || (pendingPlan && !pendingPlan.dispatched) || expandedGoalId) {
+    void refresh();
+  }
 }, 3000);
 
 export function renderHomeTab(): string {
@@ -315,7 +327,7 @@ function pendingPlanHtml(): string {
   const phase = dispatching ? "已批准 · 派发中" : dispatched ? "已批准 · 已派发" : "待确认计划";
   return `<section class="aos-card home-plan-card">
     <h3>${phase}：${esc(goal.title)}</h3>
-    <div class="aos-meta">状态 ${esc(statusLabel(goal.status))} · 预算上限 ${goal.budgetLimit} · 共 ${nodes.length} 个节点
+    <div class="aos-meta">状态 ${esc(statusLabel(goal.status))} · 预算≈${goal.budgetSpent}/${goal.budgetLimit}（按已派发/完成节点估算） · 共 ${nodes.length} 个节点
       ${approvalNodeId ? "" : " · 未找到 approval 节点，批准时将直接派发"}</div>
     ${dispatching || dispatched ? `<div class="aos-msg">${dispatching
       ? `正在派发${pendingPlan.dispatchAccount ? `（账号 ${esc(pendingPlan.dispatchAccount)}）` : ""}：运行中节点 ${running} 个、已完成 ${done} 个${failed ? `、失败 ${failed} 个` : ""}，等待账号回复回填（每 3 秒自动刷新）。`
@@ -342,10 +354,13 @@ function goalDetailHtml(goalId: string): string {
     ${detailError ? `<div class="home-error">${esc(detailError)}</div>` : ""}
     <div class="aos-grid">
       ${detailNodes.map((n) => `<div class="aos-item"><span class="aos-title">${esc(n.title)}</span>
-        <span class="aos-meta">${esc(n.kind)} · ${esc(statusLabel(n.status))}</span></div>`).join("")
+        <span class="aos-meta">${esc(n.kind)} · ${esc(statusLabel(n.status))}</span>
+        ${n.output ? `<details><summary class="aos-meta">产出全文</summary>
+          <pre class="home-pre">${esc(n.output)}</pre></details>` : ""}</div>`).join("")
         || `<div class="aos-empty">暂无节点</div>`}
     </div>
     ${detailAcceptance ? `
+    <div class="aos-meta"><strong>验收对照（${esc(templateLabel(detailAcceptance.template))}标准）</strong></div>
     <table class="home-table">
       <thead><tr><th>验收标准</th><th>证据</th><th>状态</th></tr></thead>
       <tbody>${detailAcceptance.rows.map((r) => `<tr>
@@ -354,7 +369,7 @@ function goalDetailHtml(goalId: string): string {
         || `<tr><td colspan="3">暂无验收行</td></tr>`}</tbody>
     </table>` : ""}
     <div class="aos-row">
-      <button class="aos-btn" data-home-report="${esc(goalId)}" type="button">查看报告</button>
+      <button class="aos-btn" data-home-report="${esc(goalId)}" type="button">查看产物</button>
       <button class="aos-btn" data-home-dispatch="${esc(goalId)}" type="button"
         ${dispatchingGoalId ? "disabled" : ""}>${dispatchingGoalId === goalId ? "派发中…" : "用所选账号派发"}</button>
     </div>
@@ -369,7 +384,7 @@ function goalsHtml(): string {
     ${goals.length ? `<div class="aos-grid">${goals.map((g) => `
       <div class="aos-item ${expandedGoalId === g.id ? "active" : ""}">
         <button class="aos-title" data-home-goal="${esc(g.id)}" type="button">${esc(g.title)}</button>
-        <span class="aos-meta">${esc(statusLabel(g.status))} · 预算 ${g.budgetSpent}/${g.budgetLimit}
+        <span class="aos-meta">${esc(templateLabel(g.template))} · ${esc(statusLabel(g.status))} · 预算≈${g.budgetSpent}/${g.budgetLimit}（估算）
           · ${new Date(g.createdAtMs).toLocaleString()}</span>
         ${goalDetailHtml(g.id)}
       </div>`).join("")}</div>`
@@ -389,19 +404,31 @@ function hubHtml(): string {
 
 function approvalsHtml(): string {
   const rows = overview?.pendingApprovals ?? [];
-  return `<section class="aos-card"><h3>审批 · 待确认计划</h3>
+  const card = (p: PendingApproval) => {
+    const urls = p.mediaUrls ?? [];
+    const imgs = urls.filter((u) => /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(u));
+    const vids = urls.filter((u) => /\.(mp4|mov|webm)(\?|$)/i.test(u));
+    return `<div class="aos-item"><span class="aos-title">${esc(p.title)}</span>
+      <span class="aos-meta">目标：${esc(p.goalTitle)}（${esc(templateLabel(p.template))}）</span>
+      <div class="aos-meta"><strong>待确认内容：</strong></div>
+      <pre class="home-pre">${esc(p.content || "（上游尚无产出，确认前请先检查上游节点）")}</pre>
+      ${imgs.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${imgs.map((u) =>
+        `<img src="${esc(u)}" style="width:140px;height:140px;object-fit:cover;border-radius:6px" />`).join("")}</div>` : ""}
+      ${vids.map((u) => `<video src="${esc(u)}" controls style="max-width:280px"></video>`).join("")}
+      ${p.title.includes("选图") && !imgs.length
+        ? `<div class="home-error">无候选图：上游关键帧节点尚未产出图片链接/附件，不要盲目批准；先重跑出图节点。</div>` : ""}
+      <span class="aos-row">
+        <button class="aos-btn primary" data-home-approve="${esc(p.nodeId)}" type="button">批准</button>
+        <button class="aos-btn" data-home-reject="${esc(p.nodeId)}" type="button">否决</button>
+      </span></div>`;
+  };
+  return `<section class="aos-card"><h3>审批 · 待确认</h3>
     ${watchdogHits.length ? `<div class="home-error">Watchdog 待处理：${watchdogHits.map((h) => esc(`${h.goalTitle}「${h.title}」${h.note}`)).join("；")}</div>` : ""}
     ${rows.length > 1 ? `<span class="aos-row">
       <button class="aos-btn primary" id="home-approve-all" type="button">全部批准（${rows.length}）</button>
       <button class="aos-btn" id="home-reject-all" type="button">全部否决</button></span>` : ""}
-    ${rows.length ? `<div class="aos-grid">${rows.map((p) => `
-      <div class="aos-item"><span class="aos-title">${esc(p.title)}</span>
-        <span class="aos-meta">目标：${esc(p.goalTitle)}</span>
-        <span class="aos-row">
-          <button class="aos-btn primary" data-home-approve="${esc(p.nodeId)}" type="button">批准</button>
-          <button class="aos-btn" data-home-reject="${esc(p.nodeId)}" type="button">否决</button>
-        </span></div>`).join("")}</div>`
-    : `<div class="aos-empty">没有待审批项。新建研究报告后，待确认计划会出现在这里。</div>`}
+    ${rows.length ? `<div class="aos-grid">${rows.map(card).join("")}</div>`
+    : `<div class="aos-empty">没有待审批项。目标运行到确认门（选品/剧本/选图/子题清单）时会出现在这里，并展示待确认内容。</div>`}
   </section>`;
 }
 
@@ -412,7 +439,7 @@ function runsHtml(): string {
       <thead><tr><th>目标</th><th>状态</th><th>预算消耗</th><th>创建时间</th></tr></thead>
       <tbody>${goals.map((g) => `<tr><td>${esc(g.title)}</td>
         <td><span class="aos-badge">${esc(statusLabel(g.status))}</span></td>
-        <td>${g.budgetSpent}/${g.budgetLimit}</td>
+        <td>≈${g.budgetSpent}/${g.budgetLimit}（估算）</td>
         <td>${new Date(g.createdAtMs).toLocaleString()}</td></tr>`).join("")}</tbody></table>`
     : `<div class="aos-empty">暂无运行记录。</div>`}
   </section>`;
@@ -509,16 +536,25 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number): Pro
   for (;;) {
     await new Promise((r) => setTimeout(r, 3000));
     const snap = await invoke<Snap>("get_manager_state").catch(() => null);
-    const chat = snap?.cueDirectChats?.find(
-      (c) => (c.providerId ?? "") === providerId && c.accountUuid === uuid);
+    const chat = snap?.cueDirectChats?.find((c) =>
+      c.accountUuid === uuid
+      && ((c.providerId ?? "") === providerId || !c.providerId));
     const since = chat?.messages.filter(
       (m) => m.role === "assistant" && m.createdAtMs >= sinceMs) ?? [];
     const failed = since.filter((m) => ["error", "needs_auth"].includes(m.status)).pop();
     if (failed) {
       throw new Error(`指挥官账号派发失败：${failed.error || failed.content || failed.status}。可重试，或直接手写子题`);
     }
-    const msg = since.filter((m) => m.content.trim()).pop();
-    if (msg && !["streaming", "pending", "sending", "queued", "waiting_approval"].includes(msg.status)) return msg.content;
+    if (since.some((m) => m.status === "waiting_approval")) {
+      throw new Error("指挥官账号等待授权确认（waiting_approval），请到该账号会话处理后重试");
+    }
+    const msg = since.filter((m) =>
+      m.content.trim() || (m.media?.length ?? 0) > 0).pop();
+    if (msg && !["streaming", "pending", "sending", "queued"].includes(msg.status)) {
+      const mediaUrls = (msg.media ?? []).map((a) => a.url).filter(Boolean);
+      return mediaUrls.length
+        ? `${msg.content}\n【媒体附件】\n${mediaUrls.join("\n")}` : msg.content;
+    }
     planningSecs = Math.floor((Date.now() - started) / 1000);
     paint();
     if (planningSecs >= 180) {
@@ -602,7 +638,17 @@ async function approveAndDispatch(): Promise<void> {
   if (!acc) { actionError = "请先选择派发账号再批准派发"; paint(); return; }
   const { goal, approvalNodeId } = pendingPlan;
   pendingPlan.dispatchAccount = `${acc.providerId} · ${acc.alias || acc.uuid.slice(0, 8)}`;
-  dispatchingGoalId = goal.id; paint();
+  dispatchingGoalId = goal.id;
+  // 乐观更新：批准后计划卡立即显示已批准/节点完成，不等下一轮刷新
+  if (approvalNodeId) {
+    const node = pendingPlan.nodes.find((n) => n.id === approvalNodeId);
+    if (node) node.status = "done";
+    if (overview) {
+      overview.pendingApprovals = overview.pendingApprovals
+        .filter((x) => x.nodeId !== approvalNodeId);
+    }
+  }
+  paint();
   void refresh(); // 立即拉一次节点状态，计划卡马上显示运行中节点
   try {
     if (approvalNodeId) {
@@ -664,7 +710,7 @@ async function loadDetail(goalId: string): Promise<void> {
   detailNodes = nodes.status === "fulfilled" ? nodes.value : [];
   if (nodes.status === "rejected") errors.push(`节点加载失败：${String(nodes.reason)}`);
   detailAcceptance = acc.status === "fulfilled" ? acc.value : null;
-  if (acc.status === "rejected") errors.push(`验收对照加载失败（非研究报告目标可能无验收表）：${String(acc.reason)}`);
+  if (acc.status === "rejected") errors.push(`验收对照加载失败：${String(acc.reason)}`);
   detailError = errors.join("；");
   detailLoading = false;
   paint();
@@ -672,6 +718,16 @@ async function loadDetail(goalId: string): Promise<void> {
 
 async function decideApproval(nodeId: string, approved: boolean): Promise<void> {
   actionError = ""; notice = "";
+  // 乐观更新：点击后立即从待审批移除，不等刷新轮次
+  if (overview) {
+    overview.pendingApprovals = overview.pendingApprovals
+      .filter((x) => x.nodeId !== nodeId);
+  }
+  if (pendingPlan) {
+    const node = pendingPlan.nodes.find((n) => n.id === nodeId);
+    if (node) node.status = approved ? "done" : "failed";
+  }
+  paint();
   try {
     await invoke("agentos_approve_node", { nodeId, approved });
     notice = approved ? "已批准，可到总控目标卡派发。" : "已否决。";
@@ -770,7 +826,7 @@ document.addEventListener("click", (ev) => {
   if (reportBtn?.dataset.homeReport) {
     const goalId = reportBtn.dataset.homeReport;
     void invoke<string>("agentos_goal_report", { goalId })
-      .then((r) => { detailReport = r || "（报告为空，目标可能尚未完成）"; paint(); })
+      .then((r) => { detailReport = r || "（产物为空，目标可能尚未完成）"; paint(); })
       .catch(fail);
     return;
   }

@@ -78,6 +78,71 @@ function esc(s: string): string {
   return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
 }
 
+// ---- 输入草稿保留（Build #17：providerId/uuid 被实时刷新冲掉） ----
+// paint/主界面重渲染前捕获画布内全部输入值与焦点，重绘后恢复；
+// 节点编辑字段按节点 id 分开存，切换节点不串值。
+const drafts = new Map<string, string>();
+const draftChecks = new Map<string, boolean>();
+let draftFocus: { id: string; start: number | null; end: number | null } | null = null;
+function draftKey(id: string): string {
+  return id.startsWith("canvas-node-") ? `${selectedNode}:${id}` : id;
+}
+function captureDrafts(): void {
+  const panel = document.getElementById("canvas-panel");
+  if (!panel) return;
+  panel.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+    "input[id], textarea[id], select[id]").forEach((el) => {
+    if (el instanceof HTMLInputElement && el.type === "checkbox") {
+      draftChecks.set(draftKey(el.id), el.checked);
+    } else {
+      drafts.set(draftKey(el.id), el.value);
+    }
+  });
+  const ae = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+  draftFocus = ae && panel.contains(ae) && ae.id
+    ? { id: ae.id, start: ae.selectionStart, end: ae.selectionEnd } : null;
+}
+function restoreDrafts(): void {
+  const panel = document.getElementById("canvas-panel");
+  if (!panel) return;
+  panel.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+    "input[id], textarea[id], select[id]").forEach((el) => {
+    const key = draftKey(el.id);
+    if (el instanceof HTMLInputElement && el.type === "checkbox") {
+      if (draftChecks.has(key)) el.checked = draftChecks.get(key)!;
+    } else if (drafts.has(key)) {
+      el.value = drafts.get(key)!;
+    }
+  });
+  if (draftFocus) {
+    const next = document.getElementById(draftFocus.id) as
+      HTMLInputElement | HTMLTextAreaElement | null;
+    if (next) {
+      next.focus();
+      try { next.setSelectionRange(draftFocus.start, draftFocus.end); }
+      catch { /* select 等无选区 */ }
+    }
+  }
+}
+function dv(id: string, def = ""): string { return esc(drafts.get(id) ?? def); }
+function dvNode(id: string, def = ""): string {
+  return esc(drafts.get(`${selectedNode}:${id}`) ?? def);
+}
+document.addEventListener("input", (ev) => {
+  const t = ev.target as HTMLInputElement | HTMLTextAreaElement;
+  if (!t.id || !t.closest?.("#canvas-panel")) return;
+  if (t instanceof HTMLInputElement && t.type === "checkbox") {
+    draftChecks.set(draftKey(t.id), t.checked);
+  } else drafts.set(draftKey(t.id), t.value);
+});
+document.addEventListener("change", (ev) => {
+  const t = ev.target as HTMLInputElement | HTMLSelectElement;
+  if (!t.id || !t.closest?.("#canvas-panel")) return;
+  if (t instanceof HTMLInputElement && t.type === "checkbox") {
+    draftChecks.set(draftKey(t.id), t.checked);
+  } else drafts.set(draftKey(t.id), t.value);
+});
+
 async function refresh(): Promise<void> {
   try {
     projects = await invoke<CProject[]>("agentos_canvas_list");
@@ -104,11 +169,34 @@ async function refresh(): Promise<void> {
 }
 
 function nodeHtml(n: CNode): string {
+  const mediaThumb = (c: string) =>
+    /\.(mp4|mov|webm)(\?|$)/i.test(c)
+      ? `<video src="${esc(c)}" controls style="width:96px;height:64px;object-fit:cover"></video>`
+      : /^https?:/.test(c)
+        ? `<img src="${esc(c)}" style="width:56px;height:56px;object-fit:cover" />`
+        : esc(c.slice(0, 30));
   const cands = n.candidates.length
     ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${n.candidates.map((c, i) =>
         `<button data-canvas-pick="${n.id}:${i}" style="border:${i === n.selected ? "2px solid #2dd4bf" : "1px solid #555"};padding:1px;background:none;cursor:pointer">
-         ${/^https?:/.test(c) ? `<img src="${esc(c)}" style="width:56px;height:56px;object-fit:cover" />` : esc(c.slice(0, 30))}</button>`).join("")}</div>`
+         ${mediaThumb(c)}</button>`).join("")}</div>`
     : "";
+  // 选图确认：展示上游候选图；无候选图明说，不假装（Build #17）
+  let confirmHtml = "";
+  if (n.kind === "confirm" && graph) {
+    const upstream = graph.edges.filter((e) => e.toId === n.id)
+      .map((e) => graph!.nodes.find((u) => u.id === e.fromId))
+      .filter(Boolean) as CNode[];
+    const imgs = upstream.flatMap((u) => [
+      ...u.candidates,
+      ...(u.output.match(/https?:\/\/[^\s"'<>）)]+/g) ?? []),
+    ]).filter((c, i, arr) => arr.indexOf(c) === i
+      && /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(c));
+    confirmHtml = imgs.length
+      ? `<div style="font-size:11px;color:#fbbf24">候选图 ${imgs.length} 张（在上游出图节点点选采用版本）：</div>
+         <div style="display:flex;gap:4px;flex-wrap:wrap">${imgs.map((c) =>
+           `<img src="${esc(c)}" style="width:56px;height:56px;object-fit:cover;border-radius:4px" />`).join("")}</div>`
+      : `<div style="font-size:11px;color:#f87171">无候选图：上游尚未产出图片链接/附件，先运行上游出图节点，不要盲目确认。</div>`;
+  }
   return `<div class="canvas-node" data-canvas-node="${n.id}"
     style="position:absolute;left:${n.x}px;top:${n.y}px;width:220px;background:#1b2432;color:#e5e7eb;
     border:2px solid ${selectedNode === n.id ? "#2dd4bf" : nodeGroup(n) ? groupColor(nodeGroup(n)) : KIND_COLOR[n.kind] ?? "#555"};
@@ -120,11 +208,12 @@ function nodeHtml(n: CNode): string {
     <div style="font-size:12px;opacity:.9;max-height:54px;overflow:hidden">${esc(n.prompt)}</div>
     ${n.kind === "subcanvas" ? `<div style="font-size:11px;color:#2dd4bf">子项目：${esc(projects.find((p) => p.id === subRef(n))?.title ?? subRef(n) ?? "未选择")}（双击打开）</div>` : ""}
     ${n.output ? `<div style="font-size:11px;color:#93c5fd;max-height:60px;overflow:auto">${esc(n.output.slice(0, 300))}</div>` : ""}
-    ${cands}
+    ${cands}${confirmHtml}
     <div style="display:flex;gap:4px;margin-top:4px">
       <button data-canvas-connect="${n.id}">${connectFrom === n.id ? "点目标节点…" : "连线→"}</button>
       <button data-canvas-delnode="${n.id}">删</button>
-      ${n.status === "failed" ? `<button data-canvas-retry="${n.id}">重试</button>` : ""}
+      ${n.status === "failed" || (n.status === "pending" && n.output.startsWith("失败："))
+        ? `<button data-canvas-retry="${n.id}">重试</button>` : ""}
       ${n.status === "awaiting_confirm" && n.kind !== "subcanvas" ? `<button data-canvas-confirm="${n.id}">确认继续</button>` : ""}
       ${n.status === "awaiting_confirm" && n.kind === "subcanvas" ? `<span style="font-size:11px">子画布待确认，双击进入处理后重跑</span>` : ""}
     </div></div>`;
@@ -208,7 +297,7 @@ function tabsHtml(): string {
 }
 function appsHtml(): string {
   return `<section class="aos-card"><h3>创作工作台</h3>
-    <div class="aos-sub">统一编排文本创作、多图筛选、图生视频与多 Agent 协作（能力池 ${pools.length} 个）</div>
+    <div class="aos-sub">统一编排文本创作、多图筛选、图生视频与多 Agent 协作（能力池 ${pools.length} 个${pools.length ? "" : "，未配置：运行画布时将自动选在线账号，也可到「能力池」页签按文案/生图/视频配置指定账号"}）</div>
     ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
     <div class="aos-grid">
       <div class="aos-item"><strong>无限画布工作流</strong>
@@ -234,7 +323,7 @@ function recentHtml(): string {
     <button class="aos-btn" data-canvas-new="short_film">＋ 短片工作流模板</button></div>
     <div class="aos-grid">${projects.map((pr) =>
       `<div class="aos-item"><div class="aos-row"><button class="aos-title" data-canvas-open="${pr.id}">${esc(pr.title)}</button>
-       <span class="aos-meta">v${pr.version ?? 1} · 预算 ${pr.budgetSpent}/${pr.budgetLimit} · 更新于 ${new Date(pr.updatedAtMs).toLocaleString()}</span>
+       <span class="aos-meta">v${pr.version ?? 1} · 预算≈${pr.budgetSpent}/${pr.budgetLimit}（估算） · 更新于 ${new Date(pr.updatedAtMs).toLocaleString()}</span>
        <button class="aos-btn" data-canvas-open="${pr.id}">进入画布</button>
        <button class="aos-btn" data-canvas-delproj="${pr.id}">删除</button></div></div>`).join("")
       || `<div class="aos-empty">暂无项目</div>`}</div></section>`;
@@ -244,7 +333,7 @@ function poolsHtml(): string {
     <div class="aos-sub">按「文案 / 生图 / 视频 / 视觉审阅」分组组织已登录账号，画布节点按优先级或并发负载路由执行。未绑定池时自动选择在线账号。</div>
     ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
     <div class="aos-row">
-      <input class="aos-input" id="pool-name" placeholder="池名，如：生图池" style="width:140px" />
+      <input class="aos-input" id="pool-name" placeholder="池名，如：生图池" style="width:140px" value="${dv("pool-name")}" />
       <select class="aos-select" id="pool-cap" style="width:auto">
         ${Object.entries(CAP_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
       <select class="aos-select" id="pool-strategy" style="width:auto">
@@ -255,13 +344,14 @@ function poolsHtml(): string {
        <span class="aos-meta">${CAP_LABEL[pool.capability] ?? pool.capability} · ${pool.strategy === "load" ? "负载路由" : "优先级路由"} · ${pool.members.length} 个账号</span>
        ${pool.members.map((m) => `<div class="aos-meta">优先级 ${m.priority} · ${esc(m.label || m.accountUuid)}（${esc(m.providerId)}）</div>`).join("")}
        <div class="aos-row">
-         <input class="aos-input" id="pool-m-provider-${pool.id}" placeholder="providerId" style="width:110px" />
-         <input class="aos-input" id="pool-m-uuid-${pool.id}" placeholder="账号 uuid" style="width:180px" />
-         <input class="aos-input" id="pool-m-label-${pool.id}" placeholder="备注名" style="width:110px" />
+         <input class="aos-input" id="pool-m-provider-${pool.id}" placeholder="providerId" style="width:110px" value="${dv(`pool-m-provider-${pool.id}`)}" />
+         <input class="aos-input" id="pool-m-uuid-${pool.id}" placeholder="账号 uuid" style="width:180px" value="${dv(`pool-m-uuid-${pool.id}`)}" />
+         <input class="aos-input" id="pool-m-label-${pool.id}" placeholder="备注名" style="width:110px" value="${dv(`pool-m-label-${pool.id}`)}" />
          <input class="aos-input" id="pool-m-pri-${pool.id}" type="number" value="1" style="width:60px" />
          <button class="aos-btn" data-pool-add="${pool.id}">加入账号</button>
          <button class="aos-btn" data-pool-del="${pool.id}">删除池</button></div></div>`).join("")
-      || `<div class="aos-empty">尚未配置能力池。未绑定池时画布节点将自动选择在线账号。</div>`}</div></section>`;
+      || `<div class="aos-empty">尚未配置能力池（0 个）。不配置也能运行：画布会按文案/生图/视频自动选在线账号（已登录且配额未满）。
+        如需指定账号：先填池名建池（如「生图池」选生图），再把「账号」页的 providerId 与账号 uuid 加入池。</div>`}</div></section>`;
 }
 function materialsHtml(): string {
   const list = materials.filter((m) => materialFilter === "all"
@@ -272,8 +362,8 @@ function materialsHtml(): string {
     <div class="aos-row">
       ${[["all", "全部"], ["image", "图片"], ["video", "视频"]].map(([k, v]) =>
         `<button class="aos-btn ${materialFilter === k ? "primary" : ""}" data-material-filter="${k}">${v}</button>`).join("")}
-      <input class="aos-input" id="material-import-name" placeholder="素材名" style="width:130px" />
-      <input class="aos-input" id="material-import-content" placeholder="素材 URL 或文本内容" style="flex:1;width:auto" />
+      <input class="aos-input" id="material-import-name" placeholder="素材名" style="width:130px" value="${dv("material-import-name")}" />
+      <input class="aos-input" id="material-import-content" placeholder="素材 URL 或文本内容" style="flex:1;width:auto" value="${dv("material-import-content")}" />
       <button class="aos-btn" id="material-import">导入素材</button>
       <button class="aos-btn" id="material-export">导出全部原件</button></div>
     <div class="aos-grid">${list.map((m) =>
@@ -303,14 +393,14 @@ function panelHtml(): string {
   }
   const projRows = projects.map((p) =>
     `<div class="aos-item"><div class="aos-row"><button class="aos-title" data-canvas-open="${p.id}">${esc(p.title)}</button>
-     <span class="aos-meta">${esc(p.template)} · 预算 ${p.budgetSpent}/${p.budgetLimit}</span>
+     <span class="aos-meta">${esc(p.template)} · 预算≈${p.budgetSpent}/${p.budgetLimit}（估算）</span>
      <button class="aos-btn" data-canvas-delproj="${p.id}">删</button></div></div>`).join("");
   const sel = graph?.nodes.find((n) => n.id === selectedNode);
   return `<div class="aos-wrap">${tabsHtml()}
     <section class="aos-card"><h3>创作工作台</h3>
     ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
     <div class="aos-row">
-      <input class="aos-input" style="flex:1;width:auto" id="canvas-title" placeholder="项目名，如：产品短片" />
+      <input class="aos-input" style="flex:1;width:auto" id="canvas-title" placeholder="项目名，如：产品短片" value="${dv("canvas-title")}" />
       <select class="aos-select" style="width:auto" id="canvas-template">
         <option value="short_film">短片模板</option>
         <option value="vertical_30s">30s 竖屏多镜头模板</option>
@@ -336,8 +426,9 @@ function panelHtml(): string {
       <details style="display:inline"><summary style="cursor:pointer;font-size:12px">更多节点</summary>
       ${Object.keys(KIND_LABEL).filter((k) => !["text", "material_input", "ai_write", "ai_image", "confirm", "ai_video", "export", "group"].includes(k))
         .map((k) => `<button class="aos-btn" data-canvas-add="${k}">+${KIND_LABEL[k]}</button>`).join("")}</details>
-      <input class="aos-input" id="canvas-provider" placeholder="providerId" style="width:130px" />
-      <input class="aos-input" id="canvas-account" placeholder="已登录账号 uuid" style="width:190px" />
+      <input class="aos-input" id="canvas-provider" placeholder="providerId（留空自动选）" style="width:150px" value="${dv("canvas-provider")}" />
+      <input class="aos-input" id="canvas-account" placeholder="已登录账号 uuid（留空自动选）" style="width:210px" value="${dv("canvas-account")}" />
+      <span class="aos-meta">${pools.length ? `能力池 ${pools.length} 个，按文案/生图/视频路由` : "能力池未配置（0 个）：留空将自动选在线账号，或到「能力池」页签配置"}</span>
       <button class="aos-btn primary" id="canvas-run" ${running ? "disabled" : ""}>▶ 运行画布</button>
       <button class="aos-btn" id="canvas-appmode">${appMode ? "退出 App Mode" : "App Mode 参数面板"}</button>
       <button class="aos-btn" id="canvas-togoal">转为目标任务图</button>
@@ -364,10 +455,10 @@ function panelHtml(): string {
     <div class="aos-row">
     </div>
     <div class="aos-row"><span class="aos-meta">变量（prompt 中 {{名}} 引用）：</span>
-      <input class="aos-input" id="canvas-var-name" style="width:120px" placeholder="变量名" />
-      <input class="aos-input" id="canvas-var-value" style="flex:1;width:auto" placeholder="变量值" />
+      <input class="aos-input" id="canvas-var-name" style="width:120px" placeholder="变量名" value="${dv("canvas-var-name")}" />
+      <input class="aos-input" id="canvas-var-value" style="flex:1;width:auto" placeholder="变量值" value="${dv("canvas-var-value")}" />
       <button class="aos-btn" id="canvas-var-set">设置变量</button>
-      <input class="aos-input" id="canvas-group-name" style="width:110px" placeholder="分组名" />
+      <input class="aos-input" id="canvas-group-name" style="width:110px" placeholder="分组名" value="${dv("canvas-group-name")}" />
       <button class="aos-btn" id="canvas-group-collapse">分组折叠为子画布</button>
       <span class="aos-meta">${Object.entries(canvasVars).map(([k, v]) => `{{${esc(k)}}}=${esc(v)}`).join(" · ")}</span>
     </div>
@@ -377,8 +468,8 @@ function panelHtml(): string {
       ${canvasAppParams.length ? canvasAppParams.map(appParamField).join("")
         : `<div class="aos-empty">暂无暴露参数（在 prompt 中写 {{变量}} 或设置变量后出现）</div>`}
       <div class="aos-row">
-        <input class="aos-input" id="canvas-app-provider" placeholder="providerId（确定性节点可空）" style="width:180px" />
-        <input class="aos-input" id="canvas-app-account" placeholder="已登录账号 uuid（确定性节点可空）" style="width:220px" />
+        <input class="aos-input" id="canvas-app-provider" placeholder="providerId（确定性节点可空）" style="width:180px" value="${dv("canvas-app-provider")}" />
+        <input class="aos-input" id="canvas-app-account" placeholder="已登录账号 uuid（确定性节点可空）" style="width:220px" value="${dv("canvas-app-account")}" />
         <button class="aos-btn primary" id="canvas-app-run" ${running ? "disabled" : ""}>填参运行</button>
       </div>
       <div><strong>运行结果</strong>${graph.nodes.filter((n) => n.status === "done" && n.output.trim())
@@ -396,8 +487,8 @@ function panelHtml(): string {
     <div style="font-size:11px;opacity:.7">拖空白处平移 · 滚轮缩放 · 拖节点移动 · 「连线→」后点目标节点 · 点连线删除</div>
     ${sel ? `<div style="display:grid;gap:6px;border:1px solid #334155;padding:8px;border-radius:8px">
       <strong>编辑节点：${esc(sel.title)}</strong>
-      <input id="canvas-node-title" value="${esc(sel.title)}" />
-      <textarea id="canvas-node-prompt" rows="3">${esc(sel.prompt)}</textarea>
+      <input id="canvas-node-title" value="${dvNode("canvas-node-title", sel.title)}" />
+      <textarea id="canvas-node-prompt" rows="3">${dvNode("canvas-node-prompt", sel.prompt)}</textarea>
       <label style="font-size:12px">候选数（出图/视频并发候选）
         <input id="canvas-node-cands" type="number" min="1" max="8" style="width:60px"
           value="${(() => { try { return JSON.parse(sel.config || "{}").candidateCount ?? 1; } catch { return 1; } })()}" /></label>
@@ -482,7 +573,7 @@ function panelHtml(): string {
           value="${Number(cfgOf(sel).timeoutSecs ?? 30)}" /></label>` : ""}
       <button id="canvas-node-reset-down">从此节点局部重跑（下游重置）</button>
       <label style="font-size:12px">人工编辑中间结果（保存为完成，下游据此继续）
-        <textarea id="canvas-node-output" rows="2">${esc(sel.output)}</textarea></label>
+        <textarea id="canvas-node-output" rows="2">${dvNode("canvas-node-output", sel.output)}</textarea></label>
       <button id="canvas-node-save-output">保存中间结果</button>
       <label style="font-size:12px">分组名（同组同色边框）
         <input id="canvas-node-group" value="${esc(nodeGroup(sel))}" placeholder="如：镜头组" /></label>
@@ -502,7 +593,12 @@ function panelHtml(): string {
 
 function paint(): void {
   const el = document.getElementById("canvas-panel");
-  if (el) { el.innerHTML = panelHtml(); bindStage(); void fillGoalPick(); }
+  if (el) {
+    captureDrafts();
+    el.innerHTML = panelHtml();
+    restoreDrafts();
+    bindStage(); void fillGoalPick();
+  }
 }
 
 async function fillGoalPick(): Promise<void> {
@@ -515,6 +611,7 @@ async function fillGoalPick(): Promise<void> {
 }
 
 export function renderCanvasTab(): string {
+  captureDrafts(); // 主界面重渲染前先存草稿，panelHtml 用 dv() 回填
   void refresh();
   return `<div id="canvas-panel">${panelHtml()}</div>`;
 }
@@ -578,22 +675,59 @@ function saveViewport(): void {
 }
 
 // ---- 执行引擎（阶段B）：拓扑推进，text 复用账号派发，媒体节点可插拔执行器 ----
-type SnapMsg = { role: string; content: string; status: string; createdAtMs: number };
+type SnapMsg = { role: string; content: string; status: string; createdAtMs: number;
+  error?: string | null;
+  media?: { kind: string; url: string; localPath?: string | null }[] };
 type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[];
   accounts?: { providerId: string; uuid: string; alias?: string;
     authState?: string; quotaPercent?: number | null }[] };
 
-async function waitReply(providerId: string, uuid: string, sinceMs: number): Promise<string> {
+type ReplyFull = { content: string; mediaUrls: string[] };
+async function waitReplyFull(
+  providerId: string, uuid: string, sinceMs: number, label = "",
+): Promise<ReplyFull> {
+  // 轮询快照等账号回复：error/needs_auth/waiting_approval 立即明确失败，
+  // 不再空等 6 分钟（Build #17 超时根因之一：旧版只认 streaming/pending/sending）。
   for (let i = 0; i < 120; i++) {
     await new Promise((r) => setTimeout(r, 3000));
     const snap = await invoke<Snap>("get_manager_state").catch(() => null);
-    const chat = snap?.cueDirectChats?.find(
-      (c) => (c.providerId ?? "") === providerId && c.accountUuid === uuid);
-    const msg = chat?.messages.filter(
-      (m) => m.role === "assistant" && m.createdAtMs >= sinceMs && m.content.trim()).pop();
-    if (msg && !["streaming", "pending", "sending"].includes(msg.status)) return msg.content;
+    const chat = snap?.cueDirectChats?.find((c) =>
+      c.accountUuid === uuid
+      && ((c.providerId ?? "") === providerId || !c.providerId));
+    const since = chat?.messages.filter(
+      (m) => m.role === "assistant" && m.createdAtMs >= sinceMs) ?? [];
+    const failed = since.filter(
+      (m) => ["error", "needs_auth"].includes(m.status)).pop();
+    if (failed) {
+      throw new Error(failed.status === "needs_auth"
+        ? `账号 ${providerId} 登录已失效（needs_auth）：请到「账号」重新登录后，点节点「重试」或再运行画布（已填内容保留）`
+        : `账号 ${providerId} 派发失败：${failed.error || failed.content || failed.status}。可换账号或点「重试」`);
+    }
+    if (since.some((m) => m.status === "waiting_approval")) {
+      throw new Error(`账号 ${providerId} 等待授权确认（waiting_approval）：请到该账号会话处理授权后，点节点「重试」（未继续空等）`);
+    }
+    const msg = since.filter((m) =>
+      m.content.trim() || (m.media?.length ?? 0) > 0).pop();
+    if (msg && !["streaming", "pending", "sending", "queued"]
+      .includes(msg.status)) {
+      return {
+        content: msg.content,
+        mediaUrls: (msg.media ?? []).map((a) => a.url).filter(Boolean),
+      };
+    }
+    if (label && i > 0 && i % 5 === 0) {
+      message = `${label}：等待账号 ${providerId} 回复已 ${(i + 1) * 3} 秒（最长 360 秒）…`;
+      paint();
+    }
   }
-  throw new Error("等待账号回复超时（6 分钟）");
+  throw new Error(
+    `等待账号 ${providerId} 回复超时（360 秒）：账号可能未真正派发、协议无响应或生成过慢。` +
+    `已完成节点与已填内容保留，可换账号后点节点「重试」或再运行画布续跑`);
+}
+async function waitReply(providerId: string, uuid: string, sinceMs: number): Promise<string> {
+  const r = await waitReplyFull(providerId, uuid, sinceMs);
+  return r.mediaUrls.length
+    ? `${r.content}\n【媒体附件】\n${r.mediaUrls.join("\n")}` : r.content;
 }
 
 function extractUrls(text: string): string[] {
@@ -602,35 +736,65 @@ function extractUrls(text: string): string[] {
 
 /// 可插拔媒体执行器：默认走已登录账号派发（让账号出图/出视频并回链接）；
 /// 无账号时明确报错，绝不假装成功。后续可在此接入专用生图/生视频 API。
-async function runMediaNode(node: CNode, prompt: string, providerId: string, uuid: string): Promise<string[]> {
+async function runMediaNode(
+  node: CNode, prompt: string, providerId: string, uuid: string,
+): Promise<{ urls: string[]; calls: number }> {
   if (!providerId || !uuid) {
-    throw new Error(`节点「${node.title}」无可用执行器：请填写已登录账号（providerId + uuid），或后续接入生图/生视频 API`);
+    throw new Error(
+      `节点「${node.title}」无可用账号：能力池未配置且无在线账号。` +
+      `请先登录账号，或在画布上方填 providerId + 账号 uuid，或到「能力池」页签配置生图/视频池`);
   }
   let count = 1;
-  try { count = Math.max(1, Math.min(8, JSON.parse(node.config || "{}").candidateCount ?? 1)); } catch { /* keep 1 */ }
+  let aspect = "";
+  try {
+    const cfg = JSON.parse(node.config || "{}");
+    count = Math.max(1, Math.min(8, cfg.candidateCount ?? 1));
+    aspect = String(cfg.aspectRatio ?? "");
+  } catch { /* keep defaults */ }
   const kindWord = node.kind === "ai_image" ? "图片" : "视频";
-  // 并发候选：同一节点多路并发派发，候选并排选
-  const replies = await Promise.all(Array.from({ length: count }, async (_, i) => {
+  const urls: string[] = [];
+  // 候选串行派发同一账号：并发发送会互相顶掉/回填同一条回复（旧版问题）
+  for (let i = 0; i < count; i++) {
     const since = Date.now();
     await invoke("send_direct_message", {
       providerId, uuid,
-      content: `请生成${kindWord}（候选 ${i + 1}/${count}）：${prompt}\n生成后请直接给出${kindWord}链接（URL）。`,
+      content: `请直接生成${kindWord}（候选 ${i + 1}/${count}${aspect ? `，画幅 ${aspect}` : ""}），不要只给提示词或文字描述：${prompt}\n生成后请直接给出${kindWord}链接（URL）或以${kindWord}附件返回。`,
       attachments: undefined,
     });
-    return waitReply(providerId, uuid, since);
-  }));
-  const urls = replies.flatMap(extractUrls);
-  if (urls.length === 0) {
-    throw new Error(`节点「${node.title}」账号回复未包含${kindWord}链接，未假装成功。回复摘要：${replies[0]?.slice(0, 120) ?? ""}`);
+    const reply = await waitReplyFull(providerId, uuid, since,
+      `节点「${node.title}」候选 ${i + 1}/${count}`);
+    const found = [...reply.mediaUrls, ...extractUrls(reply.content)]
+      .filter((u, idx, arr) => arr.indexOf(u) === idx);
+    const matched = found.filter((u) => node.kind === "ai_image"
+      ? /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(u) || reply.mediaUrls.includes(u)
+      : /\.(mp4|mov|webm|m3u8)(\?|$)/i.test(u) || reply.mediaUrls.includes(u));
+    urls.push(...matched.filter((u) => !urls.includes(u)));
   }
-  return urls;
+  if (urls.length === 0) {
+    throw new Error(
+      `节点「${node.title}」账号回复未包含${kindWord}链接/附件，未假装成功。` +
+      `该账号可能不支持生成${kindWord}，请换生图/视频能力池账号后重试`);
+  }
+  return { urls, calls: count };
 }
 
 // 递归执行项目（含子画布展开）：chain 防递归环，depth 上限 5。
 // 返回 "done" | "paused"（选图确认暂停，含子画布内暂停）。
+type RoutedAcc = { providerId: string; accountUuid: string; label: string };
+type AccountsByCap = Partial<Record<"copy" | "image" | "video", RoutedAcc>>;
+function accFor(node: CNode, providerId: string, uuid: string,
+                byCap: AccountsByCap): { pid: string; uid: string } {
+  const cap = node.kind === "ai_image" ? "image"
+    : node.kind === "ai_video" ? "video" : "copy";
+  const routed = byCap[cap];
+  return {
+    pid: node.providerId || routed?.providerId || providerId,
+    uid: node.accountUuid || routed?.accountUuid || uuid,
+  };
+}
 async function runProject(
   projectId: string, providerId: string, uuid: string,
-  depth: number, chain: Set<string>,
+  depth: number, chain: Set<string>, byCap: AccountsByCap = {},
 ): Promise<string> {
   if (depth > 5) throw new Error("子画布嵌套超过 5 层");
   if (chain.has(projectId)) throw new Error("子画布引用成环");
@@ -664,7 +828,7 @@ async function runProject(
           if (node.kind === "subcanvas") {
             const subId = subRef(node);
             if (!subId) throw new Error(`子画布节点「${node.title}」未选择子项目`);
-            const subStatus = await runProject(subId, providerId, uuid, depth + 1, new Set(chain));
+            const subStatus = await runProject(subId, providerId, uuid, depth + 1, new Set(chain), byCap);
             if (subStatus === "paused") {
               await invoke("agentos_canvas_node_status",
                 { nodeId: node.id, status: "awaiting_confirm", output: "子画布暂停在选图确认" });
@@ -690,13 +854,14 @@ async function runProject(
             return;
           }
           if (node.kind === "loop") {
-            const pid = node.providerId || providerId;
-            const uid = node.accountUuid || uuid;
+            const { pid, uid } = accFor(node, providerId, uuid, byCap);
             if (!pid || !uid) throw new Error(`循环节点「${node.title}」未指派已登录账号`);
             const maxIter = Math.max(1, Math.min(10, Number(cfgOf(node).maxIterations ?? 3)));
             const until = String(cfgOf(node).untilContains ?? "");
             let acc = "";
+            let iters = 0;
             for (let i = 1; i <= maxIter; i++) {
+              iters = i;
               const since = Date.now();
               await invoke("send_direct_message", { providerId: pid, uuid: uid,
                 content: `${item.prompt}\n（第 ${i}/${maxIter} 轮${acc ? `，上一轮结果：${acc.slice(0, 1000)}，请改进` : ""}）`,
@@ -705,12 +870,11 @@ async function runProject(
               if (until && acc.includes(until)) break;
             }
             await invoke("agentos_canvas_complete_node",
-              { nodeId: node.id, output: acc, candidates: [], cost: 0 });
+              { nodeId: node.id, output: acc, candidates: [], cost: iters });
             return;
           }
           if (node.kind === "fanout") {
-            const pid = node.providerId || providerId;
-            const uid = node.accountUuid || uuid;
+            const { pid, uid } = accFor(node, providerId, uuid, byCap);
             if (!pid || !uid) throw new Error(`扇出节点「${node.title}」未指派已登录账号`);
             const items = await invoke<string[]>("agentos_canvas_fanout_items",
               { config: node.config, upstream: item.prompt });
@@ -724,12 +888,12 @@ async function runProject(
             }));
             const merged = replies.map((r, i) => `【条目${i + 1}：${items[i]}】${r}`).join("\n\n");
             await invoke("agentos_canvas_complete_node",
-              { nodeId: node.id, output: merged, candidates: replies, cost: 0 });
+              { nodeId: node.id, output: merged, candidates: replies,
+                cost: items.length });
             return;
           }
           if (node.kind === "classify" && cfgOf(node).mode === "account") {
-            const pid = node.providerId || providerId;
-            const uid = node.accountUuid || uuid;
+            const { pid, uid } = accFor(node, providerId, uuid, byCap);
             if (!pid || !uid) throw new Error(`分类节点「${node.title}」为 account 模式但未指派已登录账号`);
             const cats = ((cfgOf(node).categories as { name: string }[]) ?? [])
               .map((c) => c.name).join("/");
@@ -741,7 +905,7 @@ async function runProject(
             const out = await invoke<string>("agentos_classify_reply",
               { config: node.config, reply });
             await invoke("agentos_canvas_complete_node",
-              { nodeId: node.id, output: out, candidates: [], cost: 0 });
+              { nodeId: node.id, output: out, candidates: [], cost: 1 });
             return;
           }
           if (["transform", "aggregate", "classify", "extract"].includes(node.kind)) {
@@ -791,28 +955,30 @@ async function runProject(
               { nodeId: node.id, output: node.prompt, candidates: [], cost: 0 });
             return;
           }
-          if (node.kind === "text" && !node.providerId && !providerId) {
-            // 文本输入节点：不调用模型，内容即产物（原版语义）
+          if (node.kind === "text") {
+            // 文本输入节点：内容即产物，不派发账号（商品信息/创意设定等；
+            // 需要 AI 加工用 ai_write 节点）。避免自动选号后把输入
+            // 发给账号改写、甚至编造参数。
             await invoke("agentos_canvas_complete_node",
               { nodeId: node.id, output: node.prompt, candidates: [], cost: 0 });
             return;
           }
-          if (node.kind === "text" || node.kind === "ai_write") {
-            const pid = node.providerId || providerId;
-            const uid = node.accountUuid || uuid;
+          if (node.kind === "ai_write") {
+            const { pid, uid } = accFor(node, providerId, uuid, byCap);
             if (!pid || !uid) throw new Error(`节点「${node.title}」未指派已登录账号`);
             const since = Date.now();
             await invoke("send_direct_message",
               { providerId: pid, uuid: uid, content: item.prompt, attachments: undefined });
             const reply = await waitReply(pid, uid, since);
             await invoke("agentos_canvas_complete_node",
-              { nodeId: node.id, output: reply, candidates: [], cost: 0 });
+              { nodeId: node.id, output: reply, candidates: [], cost: 1 });
             return;
           }
-          const urls = await runMediaNode(node, item.prompt,
-            node.providerId || providerId, node.accountUuid || uuid);
+          const { pid, uid } = accFor(node, providerId, uuid, byCap);
+          const media = await runMediaNode(node, item.prompt, pid, uid);
           await invoke("agentos_canvas_complete_node",
-            { nodeId: node.id, output: urls[0], candidates: urls, cost: 0 });
+            { nodeId: node.id, output: media.urls[0],
+              candidates: media.urls, cost: media.calls });
           const doneGraph = await invoke<CGraph>("agentos_canvas_get",
             { projectId }).catch(() => null);
           recordTrace(nodePaused ? "paused" : "done",
@@ -838,42 +1004,96 @@ async function runProject(
 
 async function runCanvas(): Promise<void> {
   if (!graph || running) return;
-  running = true;
-  let providerId = (document.getElementById("canvas-provider") as HTMLInputElement)?.value.trim() ?? "";
-  let uuid = (document.getElementById("canvas-account") as HTMLInputElement)?.value.trim() ?? "";
-  if (!providerId || !uuid) {
-    // 未指派账号：能力池路由（绑池按优先级/负载，未绑池自动选在线账号，Rust 裁决）
-    const snap = await invoke<Snap>("get_manager_state").catch(() => null);
-    const seen = new Map<string, { providerId: string; accountUuid: string; label: string;
-      online: boolean; quotaUsedPercent: number; running: number }>();
-    // 阶段4 真实配额：账号 quotaPercent（已用%）接入能力池路由，
-    // 无数据才 -1 未知；在线=已登录
-    for (const a of snap?.accounts ?? []) {
-      const key = `${a.providerId}:${a.uuid}`;
-      seen.set(key, { providerId: a.providerId, accountUuid: a.uuid,
-        label: a.alias || a.uuid,
-        online: a.authState === "authenticated",
-        quotaUsedPercent: typeof a.quotaPercent === "number" ? a.quotaPercent : -1,
-        running: 0 });
-    }
-    for (const c of snap?.cueDirectChats ?? []) {
-      const key = `${c.providerId ?? ""}:${c.accountUuid}`;
-      if (!seen.has(key)) seen.set(key, { providerId: c.providerId ?? "",
-        accountUuid: c.accountUuid, label: c.accountUuid, online: true,
-        quotaUsedPercent: -1, running: 0 });
-    }
-    const routed = await invoke<{ providerId: string; accountUuid: string }>(
-      "agentos_canvas_pool_route",
-      { capability: "copy", poolId: "", candidates: [...seen.values()] }).catch(() => null);
-    if (routed) { providerId = routed.providerId; uuid = routed.accountUuid; }
+  captureDrafts();
+  // 带货画布商品信息未填：先拦截，不让下游编造参数空跑
+  const productNode = graph.nodes.find((n) =>
+    n.kind === "text" && n.title.includes("商品信息"));
+  if (graph.project.template === "commerce_video" && productNode
+    && productNode.status !== "done"
+    && productNode.prompt.trim().startsWith("填写商品")) {
+    selectedNode = productNode.id;
+    message = "先填商品信息：点「商品信息输入」节点，把内容改成真实商品（名称/价格/规格/人群/卖点/合规红线）并保存节点，再运行。未填参数下游会编造，已拦截空跑。";
+    paint();
+    return;
   }
+  running = true;
+  const manualPid = drafts.get("canvas-provider")?.trim()
+    || (document.getElementById("canvas-provider") as HTMLInputElement)?.value.trim() || "";
+  const manualUuid = drafts.get("canvas-account")?.trim()
+    || (document.getElementById("canvas-account") as HTMLInputElement)?.value.trim() || "";
+  let providerId = manualPid;
+  let uuid = manualUuid;
+  const byCap: AccountsByCap = {};
   try {
-    const status = await runProject(graph.project.id, providerId, uuid, 0, new Set());
+    if (manualPid && manualUuid) {
+      for (const cap of ["copy", "image", "video"] as const) {
+        byCap[cap] = { providerId: manualPid, accountUuid: manualUuid,
+          label: "手动指定" };
+      }
+      message = `使用手动指定账号 ${manualPid} 运行（文案/生图/视频同账号）…`;
+    } else {
+      // 未手动指定：按能力池路由（文案/生图/视频分别选），
+      // 无池时自动选在线账号（只认已登录账号，不认历史会话幻影在线）
+      const snap = await invoke<Snap>("get_manager_state").catch(() => null);
+      const candidates = (snap?.accounts ?? [])
+        .filter((a) => a.providerId && a.uuid)
+        .map((a) => ({
+          providerId: a.providerId, accountUuid: a.uuid,
+          label: a.alias || a.uuid,
+          online: a.authState === "authenticated",
+          quotaUsedPercent: typeof a.quotaPercent === "number"
+            ? a.quotaPercent : -1,
+          running: 0,
+        }));
+      const needed = new Set<string>();
+      for (const n of graph.nodes) {
+        if (n.status === "done") continue;
+        if (n.kind === "ai_image") needed.add("image");
+        else if (n.kind === "ai_video") needed.add("video");
+        else if (["ai_write", "loop", "fanout"].includes(n.kind)
+          || (n.kind === "classify" && cfgOf(n).mode === "account")) {
+          needed.add("copy");
+        }
+      }
+      const routeNotes: string[] = [];
+      for (const cap of ["copy", "image", "video"] as const) {
+        if (!needed.has(cap)) continue;
+        const routed = await invoke<RoutedAcc>(
+          "agentos_canvas_pool_route",
+          { capability: cap, poolId: "", candidates }).catch(() => null);
+        if (routed) {
+          byCap[cap] = routed;
+          routeNotes.push(
+            `${CAP_LABEL[cap]}→${routed.providerId}·${routed.label || routed.accountUuid.slice(0, 8)}`);
+        }
+      }
+      const missing = [...needed].filter(
+        (cap) => !byCap[cap as keyof AccountsByCap]);
+      if (missing.length) {
+        throw new Error(
+          `${missing.map((c) => CAP_LABEL[c]).join("/")}无可用账号：` +
+          (pools.length
+            ? "能力池内账号不在线或配额已满，请检查池成员登录状态"
+            : "能力池未配置（0 个）且无在线账号") +
+          "。请先到「账号」登录，或在画布上方填 providerId + 账号 uuid，或到「能力池」页签配置");
+      }
+      if (byCap.copy) {
+        providerId = byCap.copy.providerId;
+        uuid = byCap.copy.accountUuid;
+      }
+      message = (pools.length
+        ? `能力池 ${pools.length} 个，按能力路由：`
+        : "能力池未配置（0 个），已自动选在线账号：")
+        + routeNotes.join("；") + "。运行中…";
+    }
+    paint();
+    const status = await runProject(
+      graph.project.id, providerId, uuid, 0, new Set(), byCap);
     message = status === "paused"
-      ? "已暂停在选图确认节点（含子画布内）：选好候选后点「确认继续」，再运行画布（断点恢复）"
+      ? "已暂停在选图确认节点（含子画布内）：在上游出图节点选好候选图，点确认节点「确认继续」，再运行画布（断点恢复）"
       : "画布运行推进完成（状态已持久化，可断点续跑）";
   } catch (e) {
-    message = `画布运行中断：${String(e)}（已完成节点状态保留，可重试续跑）`;
+    message = `画布运行中断：${String(e)}（已完成节点状态与已填内容保留；失败节点点「重试」，或直接再点「运行画布」续跑）`;
     const budget = String(e).includes("预算");
     void invoke("agentos_notify_failure", {
       title: budget ? "AgentOS 画布预算熔断" : "AgentOS 画布运行失败",

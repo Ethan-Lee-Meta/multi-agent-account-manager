@@ -83,6 +83,28 @@ pub struct PendingApproval {
   pub goal_title: String,
   pub node_id: String,
   pub title: String,
+  /// 目标模板（commerce_video/research/...），前端按类型展示。
+  pub template: String,
+  /// 待确认内容全文：上游节点产出拼接；无上游产出时为审批节点
+  /// 自身 prompt（如子题清单）。审批卡不得盲批（Build #17 实测）。
+  pub content: String,
+  /// 上游产出中的链接（选图确认的候选图/视频在此），无则为空数组，
+  /// 前端须明说无候选图，不得假装有图。
+  pub media_urls: Vec<String>,
+}
+
+/// 从文本提取 http(s) 链接（纯逻辑，去重保序）。
+pub fn extract_urls(text: &str) -> Vec<String> {
+  let mut out: Vec<String> = Vec::new();
+  for tok in text.split(|c: char| c.is_whitespace()
+    || "()[]<>\"'，。；、".contains(c)) {
+    let t = tok.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    if (t.starts_with("https://") || t.starts_with("http://"))
+      && t.len() > 10 && !out.iter().any(|x| x == t) {
+      out.push(t.to_string());
+    }
+  }
+  out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +181,8 @@ pub(crate) fn home_overview_in_store(s: &Store) -> Result<HomeOverview, String> 
     let mut stmt = s
       .conn
       .prepare(
-        "SELECT n.goal_id,g.title,n.id,n.title,n.status,n.depends_on
+        "SELECT n.goal_id,g.title,n.id,n.title,n.status,n.depends_on,
+                g.template,n.prompt
          FROM task_nodes n JOIN goals g ON g.id=n.goal_id
          WHERE n.kind='approval' AND n.status IN ('awaiting_approval','pending')
          ORDER BY g.created_at_ms DESC, n.rowid ASC",
@@ -174,13 +197,15 @@ pub(crate) fn home_overview_in_store(s: &Store) -> Result<HomeOverview, String> 
           r.get::<_, String>(3)?,
           r.get::<_, String>(4)?,
           r.get::<_, String>(5)?,
+          r.get::<_, String>(6)?,
+          r.get::<_, String>(7)?,
         ))
       })
       .map_err(|e| e.to_string())?;
     let mut out = vec![];
     for row in rows {
-      let (goal_id, goal_title, node_id, title, status, deps_json) =
-        row.map_err(|e| e.to_string())?;
+      let (goal_id, goal_title, node_id, title, status, deps_json,
+           template, prompt) = row.map_err(|e| e.to_string())?;
       let actionable = status == "awaiting_approval" || {
         let deps: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
         deps.iter().all(|d| {
@@ -191,7 +216,27 @@ pub(crate) fn home_overview_in_store(s: &Store) -> Result<HomeOverview, String> 
         })
       };
       if actionable {
-        out.push(PendingApproval { goal_id, goal_title, node_id, title });
+        // 待确认内容：上游产出全文（选品/剧本/选图确认门看得到内容再批）
+        let deps: Vec<String> =
+          serde_json::from_str(&deps_json).unwrap_or_default();
+        let mut parts: Vec<String> = vec![];
+        for dep in &deps {
+          if let Ok((dep_title, output)) = s.conn.query_row(
+            "SELECT title,output FROM task_nodes WHERE id=?1",
+            params![dep],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            if output.trim().is_empty() {
+              parts.push(format!("【{dep_title}】（上游尚无产出）"));
+            } else {
+              parts.push(format!("【{dep_title}】\n{output}"));
+            }
+          }
+        }
+        let content = if parts.is_empty() { prompt } else { parts.join("\n\n") };
+        let media_urls = extract_urls(&content);
+        out.push(PendingApproval {
+          goal_id, goal_title, node_id, title, template, content, media_urls,
+        });
       }
     }
     out
@@ -514,6 +559,8 @@ pub struct AcceptanceRow {
 #[serde(rename_all = "camelCase")]
 pub struct ResearchAcceptance {
   pub goal_id: String,
+  /// 目标模板：验收标准按模板区分（带货不用研究报告子题/引用标准）。
+  pub template: String,
   pub rows: Vec<AcceptanceRow>,
 }
 
@@ -675,18 +722,157 @@ pub fn acceptance_rows(
     .collect()
 }
 
+fn is_image_url(u: &str) -> bool {
+  let lower = u.to_lowercase();
+  [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
+    .iter().any(|e| lower.contains(e))
+    || lower.contains("/image") || lower.contains("image/")
+}
+fn is_video_url(u: &str) -> bool {
+  let lower = u.to_lowercase();
+  [".mp4", ".mov", ".webm", ".m3u8"].iter().any(|e| lower.contains(e))
+    || lower.contains("/video") || lower.contains("video/")
+}
+
+/// 带货验收（纯逻辑）：确认门/真实图片/真实视频/成片检查/发布文案/
+/// 参数编造人工核对。无媒体链接一律 fail/unverified，不假装完成。
+pub fn commerce_acceptance_rows(nodes: &[TaskNode]) -> Vec<AcceptanceRow> {
+  let find = |keys: &[&str]| nodes.iter().find(|n|
+    keys.iter().any(|k| n.title.contains(k) || n.kind == *k));
+  let mut rows = vec![];
+  // 三确认门
+  let gates: Vec<&TaskNode> =
+    nodes.iter().filter(|n| n.kind == "approval").collect();
+  if gates.is_empty() {
+    rows.push(row("选品/剧本/选图三确认门已确认", "unverified",
+      "未找到确认门节点".into()));
+  } else {
+    let pending = unfinished(&gates);
+    if pending.is_empty() {
+      rows.push(row("选品/剧本/选图三确认门已确认", "pass",
+        format!("{} 个确认门均已确认", gates.len())));
+    } else {
+      rows.push(row("选品/剧本/选图三确认门已确认", "unverified",
+        format!("确认门未全部确认（{}）", pending.join("、"))));
+    }
+  }
+  // 关键帧真实图片
+  match find(&["关键帧出图", "media_image"]) {
+    None => rows.push(row("关键帧出图产出真实图片", "unverified",
+      "未找到关键帧出图节点".into())),
+    Some(n) if n.status != "done" => rows.push(row(
+      "关键帧出图产出真实图片", "unverified",
+      format!("关键帧节点未完成（{}），尚无图片可核", n.status))),
+    Some(n) => {
+      let imgs: Vec<String> = extract_urls(&n.output).into_iter()
+        .filter(|u| is_image_url(u)).collect();
+      if imgs.is_empty() {
+        rows.push(row("关键帧出图产出真实图片", "fail",
+          "关键帧节点已完成但产出无图片链接/附件（只有文字不算出图）".into()));
+      } else {
+        rows.push(row("关键帧出图产出真实图片", "pass",
+          format!("产出含 {} 个图片链接", imgs.len())));
+      }
+    }
+  }
+  // 图生视频真实视频
+  match find(&["图生视频", "media_video"]) {
+    None => rows.push(row("图生视频产出真实视频", "unverified",
+      "未找到图生视频节点".into())),
+    Some(n) if n.status != "done" => rows.push(row(
+      "图生视频产出真实视频", "unverified",
+      format!("图生视频节点未完成（{}），尚无视频可核", n.status))),
+    Some(n) => {
+      let vids: Vec<String> = extract_urls(&n.output).into_iter()
+        .filter(|u| is_video_url(u)).collect();
+      if vids.is_empty() {
+        rows.push(row("图生视频产出真实视频", "fail",
+          "图生视频节点已完成但产出无视频链接/附件（只有文字不算出视频）".into()));
+      } else {
+        rows.push(row("图生视频产出真实视频", "pass",
+          format!("产出含 {} 个视频链接", vids.len())));
+      }
+    }
+  }
+  // 成片检查 + 发布文案
+  for (label, keys) in [("成片检查完成", &["成片检查"][..]),
+                        ("发布文案完成", &["发布文案"][..])] {
+    match find(keys) {
+      None => rows.push(row(label, "unverified",
+        format!("未找到「{label}」节点"))),
+      Some(n) if n.status != "done" => rows.push(row(label, "unverified",
+        format!("节点未完成（{}）", n.status))),
+      Some(n) if n.output.trim().is_empty() => rows.push(row(label, "fail",
+        "节点已完成但无产出".into())),
+      Some(_) => rows.push(row(label, "pass", "节点已完成且有产出".into())),
+    }
+  }
+  // 参数编造：无法自动判定，如实标未验证待人工核对
+  let marked = nodes.iter().any(|n| n.output.contains("待确认"));
+  rows.push(row("未给产品参数未编造（待确认标注）", "unverified",
+    if marked {
+      "产出中已见「待确认」标注；仍需人工核对有无编造参数".into()
+    } else {
+      "产出未见「待确认」标注；需人工核对参数是否均为已给信息".into()
+    }));
+  rows
+}
+
+/// 通用验收（非研究/非带货）：全部节点完成 + 验证节点结论，
+/// 不套用研究报告子题/引用标准。
+pub fn generic_acceptance_rows(nodes: &[TaskNode]) -> Vec<AcceptanceRow> {
+  let mut rows = vec![];
+  if nodes.is_empty() {
+    return vec![row("全部节点完成", "unverified", "目标无节点".into())];
+  }
+  let pending = unfinished(&nodes.iter().collect::<Vec<_>>());
+  if pending.is_empty() {
+    rows.push(row("全部节点完成", "pass",
+      format!("{} 个节点均已完成", nodes.len())));
+  } else {
+    rows.push(row("全部节点完成", "unverified",
+      format!("未完成节点：{}", pending.join("、"))));
+  }
+  let verifies: Vec<&TaskNode> =
+    nodes.iter().filter(|n| n.kind == "verify").collect();
+  if verifies.is_empty() {
+    rows.push(row("验证节点结论", "unverified",
+      "该模板无验证节点，需人工验收".into()));
+  } else {
+    let vpending = unfinished(&verifies);
+    if !vpending.is_empty() {
+      rows.push(row("验证节点结论", "unverified",
+        format!("验证节点未完成（{}）", vpending.join("、"))));
+    } else if verifies.iter().any(|n| n.output.trim().is_empty()) {
+      rows.push(row("验证节点结论", "fail", "验证节点已完成但无产出".into()));
+    } else {
+      rows.push(row("验证节点结论", "pass", "验证节点已完成且有产出".into()));
+    }
+  }
+  rows
+}
+
 pub(crate) fn acceptance_in_store(
   s: &Store,
   goal_id: &str,
 ) -> Result<ResearchAcceptance, String> {
-  let exists: i64 = s
-    .conn
-    .query_row("SELECT COUNT(*) FROM goals WHERE id=?1", params![goal_id], |r| r.get(0))
-    .map_err(|e| e.to_string())?;
-  if exists == 0 {
-    return Err("goal 不存在".into());
-  }
+  let template: String = s.conn.query_row(
+    "SELECT template FROM goals WHERE id=?1", params![goal_id],
+    |r| r.get(0)).map_err(|_| "goal 不存在".to_string())?;
   let nodes = load_nodes(s, goal_id)?;
+  // 验收按模板区分：带货/通用不套研究报告标准（Build #17 实测误用）
+  if template == "commerce_video" {
+    return Ok(ResearchAcceptance {
+      goal_id: goal_id.into(), template,
+      rows: commerce_acceptance_rows(&nodes),
+    });
+  }
+  if template != "research" {
+    return Ok(ResearchAcceptance {
+      goal_id: goal_id.into(), template,
+      rows: generic_acceptance_rows(&nodes),
+    });
+  }
   let vars: HashMap<String, String> = s
     .conn
     .query_row(
@@ -738,6 +924,7 @@ pub(crate) fn acceptance_in_store(
     .or_else(|| nodes.iter().find(|n| n.title == "撰写研究报告").cloned());
   Ok(ResearchAcceptance {
     goal_id: goal_id.into(),
+    template,
     rows: acceptance_rows(&criteria, &subtopics, review.as_ref(), report.as_ref()),
   })
 }
@@ -933,6 +1120,64 @@ mod tests {
     assert!(has_citation("见[12]"));
     assert!(has_citation("见 https://x.example"));
     assert!(!has_citation("见[附录]与[图一]"));
+  }
+
+  #[test]
+  fn commerce_acceptance_not_research_criteria() {
+    // 只有文字的关键帧/视频节点不得通过（Build #17 实测假装完成）
+    let nodes = vec![
+      node("选品确认", "approval", "done", ""),
+      node("剧本确认", "approval", "done", ""),
+      node("选图确认", "approval", "done", ""),
+      node("素材/关键帧出图", "media_image", "done", "已生成关键帧描述文字"),
+      node("图生视频", "media_video", "done", "视频脚本文字"),
+      node("成片检查", "verify", "done", "逐项通过"),
+      node("发布文案", "task", "done", "标题与标签"),
+    ];
+    let rows = commerce_acceptance_rows(&nodes);
+    assert!(rows.iter().all(|r| !r.criterion.contains("子题")
+      && !r.criterion.contains("引用")), "{rows:?}");
+    assert_eq!(rows[0].status, "pass");
+    assert_eq!(rows[1].status, "fail"); // 无图片链接
+    assert_eq!(rows[2].status, "fail"); // 无视频链接
+    assert_eq!(rows[5].status, "unverified"); // 编造核对人工
+    // 真实媒体链接则通过
+    let nodes2 = vec![
+      node("素材/关键帧出图", "media_image", "done",
+           "候选 https://cdn.example.com/a/1.png https://cdn.example.com/a/2.jpg"),
+      node("图生视频", "media_video", "done",
+           "成片 https://cdn.example.com/v/1.mp4"),
+    ];
+    let rows2 = commerce_acceptance_rows(&nodes2);
+    assert_eq!(rows2[1].status, "pass");
+    assert!(rows2[1].evidence.contains("2 个图片"));
+    assert_eq!(rows2[2].status, "pass");
+    // 通用验收不套研究标准
+    let grows = generic_acceptance_rows(&nodes2);
+    assert!(grows.iter().all(|r| !r.criterion.contains("子题")));
+  }
+
+  #[test]
+  fn pending_approval_carries_upstream_content_and_media() {
+    let s = Store::open_memory().unwrap();
+    s.conn.execute(
+      "INSERT INTO goals VALUES('g1','带货目标','商品','commerce_video',
+       'planned',10,0,1)", []).unwrap();
+    s.conn.execute(
+      "INSERT INTO task_nodes VALUES('n1','g1','素材/关键帧出图','media_image',
+       'p','','','[]','done',0,2,'候选图 https://cdn.example.com/1.png',1)",
+      []).unwrap();
+    s.conn.execute(
+      "INSERT INTO task_nodes VALUES('n2','g1','选图确认','approval',
+       '确认选图','','','[\"n1\"]','awaiting_approval',0,2,'',0)",
+      []).unwrap();
+    let home = home_overview_in_store(&s).unwrap();
+    assert_eq!(home.pending_approvals.len(), 1);
+    let pa = &home.pending_approvals[0];
+    assert_eq!(pa.template, "commerce_video");
+    assert!(pa.content.contains("候选图"), "{}", pa.content);
+    assert_eq!(pa.media_urls, vec!["https://cdn.example.com/1.png"]);
+    assert_eq!(extract_urls("a https://x.example/1.png, b https://x.example/1.png").len(), 1);
   }
 
   #[test]

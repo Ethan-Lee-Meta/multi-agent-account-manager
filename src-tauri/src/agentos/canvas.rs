@@ -84,9 +84,9 @@ pub fn canvas_templates() -> Vec<(&'static str, Vec<(&'static str, &'static str,
     (
       "commerce_video",
       vec![
-        ("text", "商品信息输入", "填写商品：名称、价格、规格、目标人群、主卖点（最多 3 个）、不能说的话（合规红线）。", 0.0, 0.0),
-        ("ai_write", "选品卖点提炼", "基于商品信息做选品卖点提炼：核心痛点、卖点排序（只留 3 个且可画面演示）、竞品对比、价格锚点与合规红线。文案能力池路由。", 280.0, 0.0),
-        ("ai_write", "选题/带货剧本", "策划选题并写 30-45 秒竖屏带货剧本：0-3 秒钩子抓痛点→场景演示卖点→对比/证据→价格锚点→行动号召（点购物车）。标注每句时长、画面与分镜出图提示词。文案能力池路由。", 560.0, 0.0),
+        ("text", "商品信息输入", "填写商品：名称、价格、规格、目标人群、主卖点（最多 3 个）、不能说的话（合规红线）。运行前请把本节点内容改成真实商品信息；未填的参数下游不得编造，标注「待确认」。", 0.0, 0.0),
+        ("ai_write", "选品卖点提炼", "基于商品信息做选品卖点提炼：核心痛点、卖点排序（只留 3 个且可画面演示）、竞品对比、价格锚点与合规红线。禁止编造未给产品参数（容量/功率/时长/接口/价格/功效等），未知标注「待确认」。文案能力池路由。", 280.0, 0.0),
+        ("ai_write", "选题/带货剧本", "策划选题并写 30-45 秒竖屏带货剧本：0-3 秒钩子抓痛点→场景演示卖点→对比/证据→价格锚点→行动号召（点购物车）。标注每句时长、画面与分镜出图提示词。禁止编造未给产品参数，未知标注「待确认」。文案能力池路由。", 560.0, 0.0),
         ("ai_image", "关键帧出图", "按剧本分镜生成竖屏 9:16 关键帧候选图：真实生活场景、商品清晰可辨不变形、卖点演示动作明确。生图能力池路由，每镜头多候选。", 840.0, 0.0),
         ("confirm", "选图确认", "并排对比候选关键帧，人工选定采用版本后才放行图生视频，避免浪费视频额度。", 1120.0, 0.0),
         ("ai_video", "图生视频", "用选定关键帧图生竖屏带货视频：镜头运动匹配口播节奏、商品始终清晰、钩子在前 3 秒。视频能力池路由。", 1400.0, 0.0),
@@ -620,12 +620,22 @@ pub fn agentos_canvas_complete_node(
   })
 }
 
-#[tauri::command]
-pub fn agentos_canvas_fail_node(app: AppHandle, node_id: String, error: String) -> Result<String, String> {
-  with_store(&app, |s| {
+/// 节点失败落账：错误写进 output 供界面展示，但保留上次产出与
+/// prompt/config/候选（可理解、可重试，不丢已填内容）。
+pub fn fail_node_in_store(s: &Store, node_id: &str, error: &str)
+  -> Result<String, String> {
+    let old_output: String = s.conn.query_row(
+      "SELECT output FROM canvas_nodes WHERE id=?1", params![node_id],
+      |r| r.get(0)).unwrap_or_default();
+    let output = if old_output.trim().is_empty()
+      || old_output.starts_with("失败：") {
+      format!("失败：{error}")
+    } else {
+      format!("失败：{error}\n（上次产出保留，可重试）\n{old_output}")
+    };
     s.conn.execute(
       "UPDATE canvas_nodes SET retries=retries+1, output=?1 WHERE id=?2",
-      params![format!("失败：{error}"), node_id]).map_err(|e| e.to_string())?;
+      params![output, node_id]).map_err(|e| e.to_string())?;
     let (retries, max_retries): (i64, i64) = s.conn.query_row(
       "SELECT retries,max_retries FROM canvas_nodes WHERE id=?1", params![node_id],
       |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
@@ -634,7 +644,11 @@ pub fn agentos_canvas_fail_node(app: AppHandle, node_id: String, error: String) 
     s.conn.execute("UPDATE canvas_nodes SET status=?1 WHERE id=?2", params![status, node_id])
       .map_err(|e| e.to_string())?;
     Ok(status.into())
-  })
+}
+
+#[tauri::command]
+pub fn agentos_canvas_fail_node(app: AppHandle, node_id: String, error: String) -> Result<String, String> {
+  with_store(&app, |s| fail_node_in_store(s, &node_id, &error))
 }
 
 #[tauri::command]
@@ -813,7 +827,9 @@ pub fn agentos_canvas_to_goal(app: AppHandle, project_id: String) -> Result<supe
         .filter_map(|e| ids.get(&e.from_id).cloned()).collect();
       let kind = match n.kind.as_str() {
         "confirm" => "approval", "classify" => "classify",
-        "extract" => "extract", _ => "task",
+        "extract" => "extract",
+        "ai_image" => "media_image", "ai_video" => "media_video",
+        _ => "task",
       };
       let status = if n.status == "done" { "done" } else { "pending" };
       s.conn.execute(
@@ -873,7 +889,9 @@ pub fn agentos_canvas_from_goal(app: AppHandle, goal_id: String) -> Result<Canva
       layer_count.insert(d, row + 1);
       let kind = match n.kind.as_str() {
         "approval" => "confirm", "classify" => "classify",
-        "extract" => "extract", _ => "text",
+        "extract" => "extract",
+        "media_image" => "ai_image", "media_video" => "ai_video",
+        _ => "text",
       };
       let status = if n.status == "done" { "done" } else { "pending" };
       s.conn.execute(
@@ -2252,7 +2270,9 @@ pub struct PoolCandidate {
 /// 未绑池自动选在线账号（配额占用最低、负载最低）。无可用返回 Err 明示。
 pub fn route_account(pool: Option<&CanvasPool>, candidates: &[PoolCandidate])
   -> Result<PoolCandidate, String> {
-  let usable = |c: &PoolCandidate| c.online && c.quota_used_percent < 100.0;
+  let usable = |c: &PoolCandidate| c.online
+    && !c.provider_id.trim().is_empty() && !c.account_uuid.trim().is_empty()
+    && c.quota_used_percent < 100.0;
   if let Some(pool) = pool {
     let mut members: Vec<(&CanvasPoolMember, &PoolCandidate)> = pool.members.iter()
       .filter_map(|m| candidates.iter()
@@ -2268,8 +2288,11 @@ pub fn route_account(pool: Option<&CanvasPool>, candidates: &[PoolCandidate])
       .ok_or_else(|| format!("能力池「{}」无在线且配额未满的账号", pool.name));
   }
   let mut online: Vec<&PoolCandidate> = candidates.iter().filter(|c| usable(c)).collect();
+  // 配额未知（-1）排在已知配额之后，不能因 -1 最小被优先选中
+  let quota_key = |c: &PoolCandidate| if c.quota_used_percent < 0.0 {
+    f64::MAX } else { c.quota_used_percent };
   online.sort_by(|a, b| a.running.cmp(&b.running)
-    .then(a.quota_used_percent.partial_cmp(&b.quota_used_percent)
+    .then(quota_key(a).partial_cmp(&quota_key(b))
       .unwrap_or(std::cmp::Ordering::Equal)));
   online.first().map(|c| (*c).clone())
     .ok_or_else(|| "无在线且配额未满的执行账号，请先登录账号".into())
@@ -2451,6 +2474,36 @@ mod stage1_tests {
     assert_eq!(route_account(Some(&pool), &cands).unwrap().account_uuid, "b");
     assert_eq!(route_account(None, &cands).unwrap().account_uuid, "c");
     assert!(route_account(None, &[cand("a", true, 100.0, 0)]).is_err());
+  }
+
+  #[test]
+  fn route_unknown_quota_last_and_empty_provider_unusable() {
+    let cand = |pid: &str, uuid: &str, quota: f64| PoolCandidate {
+      provider_id: pid.into(), account_uuid: uuid.into(),
+      label: uuid.into(), online: true, quota_used_percent: quota,
+      running: 0,
+    };
+    // 配额未知(-1)不优先于已知低配额；空 provider 的幻影在线账号不可用
+    let cands = vec![cand("doubao", "unknown", -1.0),
+                     cand("", "ghost", 0.0),
+                     cand("doubao", "known", 10.0)];
+    assert_eq!(route_account(None, &cands).unwrap().account_uuid, "known");
+    assert!(route_account(None, &[cand("", "ghost", 0.0)]).is_err());
+  }
+
+  #[test]
+  fn fail_node_preserves_previous_output_and_prompt() {
+    let s = Store::open_memory().unwrap();
+    s.conn.execute(
+      "INSERT INTO canvas_nodes VALUES('n1','p1','ai_image','关键帧','出图提示词',0,0,'running','上次候选图','[\"https://x/1.png\"]',0,'','',0,2,0,'{}')",
+      []).unwrap();
+    let status = fail_node_in_store(&s, "n1", "等待账号回复超时").unwrap();
+    assert_eq!(status, "pending"); // 未超重试上限，可重试续跑
+    let nodes = load_nodes(&s, "p1").unwrap();
+    assert!(nodes[0].output.contains("等待账号回复超时"));
+    assert!(nodes[0].output.contains("上次候选图"), "{}", nodes[0].output);
+    assert_eq!(nodes[0].prompt, "出图提示词");
+    assert_eq!(nodes[0].candidates.len(), 1);
   }
 
   #[test]

@@ -153,7 +153,9 @@ pub fn builtin_patterns() -> Vec<PatternTemplate> {
     PatternTemplate {
       key: "commerce_video".into(), name: "带货视频".into(),
       description: "选品分析→选品确认→选题策划→带货剧本→剧本确认→分镜设计→关键帧出图→选图确认→图生视频→成片检查→发布文案".into(),
-      version: 1, builtin: true, updated_at_ms: 0,
+      // v2：关键帧/图生视频改 media_image/media_video 真实媒体节点
+      // （旧版为 task 文本节点，只产出文字不产图/视频）；种子升级见 seed()
+      version: 2, builtin: true, updated_at_ms: 0,
       stages: vec![
         stage("product_analysis", "选品分析", "task", "选品", "商品信息/品类/价格带", "选品分析表", "none",
               "做选品分析：目标人群与使用场景、核心痛点、卖点排序（功能/价格/信任背书）、竞品对比、价格与佣金/利润空间、风险与合规红线（夸大宣传、功效承诺）。验收：给出推荐/不推荐结论与理由，卖点不超过 3 个且可被画面演示。", &[]),
@@ -167,11 +169,11 @@ pub fn builtin_patterns() -> Vec<PatternTemplate> {
               "人工确认剧本（钩子、卖点、价格话术、行动号召）后继续出图。", &["script"]),
         stage("storyboard", "分镜设计", "task", "视觉", "口播剧本", "分镜表+出图提示词", "none",
               "把剧本拆成分镜：每镜头景别、主体动作、商品露出方式、字幕要点，并给出中文与英文出图提示词（竖屏 9:16、真实生活场景、商品清晰可辨）。验收：镜头数与剧本句数对应，商品每镜可辨认。", &["confirm_script"]),
-        stage("keyframe", "素材/关键帧出图", "task", "视觉", "分镜表+出图提示词", "候选关键帧图", "none",
+        stage("keyframe", "素材/关键帧出图", "media_image", "视觉", "分镜表+出图提示词", "候选关键帧图", "none",
               "按分镜提示词生成关键帧候选图（走生图能力池），每镜头至少 2 张候选，商品外观与卖点演示一致。验收：候选图可并排对比，商品不变形、文字不乱码。", &["storyboard"]),
         stage("confirm_image", "选图确认", "approval", "用户", "候选关键帧图", "选定关键帧", "confirm",
               "人工并排选图确认采用版本后，才进入图生视频（避免视频额度浪费在废图上）。", &["keyframe"]),
-        stage("video", "图生视频", "task", "视频", "选定关键帧+分镜表", "带货视频片段", "none",
+        stage("video", "图生视频", "media_video", "视频", "选定关键帧+分镜表", "带货视频片段", "none",
               "用选定关键帧图生视频（走视频能力池）：镜头运动与口播节奏匹配，商品始终清晰，竖屏 9:16。验收：片段时长覆盖剧本、画面无明显变形、商品露出达标。", &["confirm_image"]),
         stage("final_check", "成片检查", "verify", "审核", "视频片段+剧本", "成片检查表", "review",
               "成片检查：钩子是否在前 3 秒、卖点演示是否清楚、字幕/口播是否对齐、价格与行动号召是否出现、有无违规词与夸大承诺。逐项给通过/不通过/未验证。", &["video"]),
@@ -276,12 +278,18 @@ pub fn builtin_presets() -> Vec<TeamPreset> {
 fn seed(s: &Store) -> Result<(), String> {
   let now = now_ms();
   for t in builtin_patterns() {
+    // 预置模板升级：库中旧版（未被用户编辑升版）自动更新到新版阶段
+    // （如带货 v2 媒体节点）；用户编辑过的版本 >= 新版则不覆盖。
     s.conn.execute(
-      "INSERT OR IGNORE INTO pattern_templates
+      "INSERT INTO pattern_templates
        (key,name,description,stages_json,version,builtin,created_at_ms,updated_at_ms)
-       VALUES(?1,?2,?3,?4,1,1,?5,?5)",
+       VALUES(?1,?2,?3,?4,?6,1,?5,?5)
+       ON CONFLICT(key) DO UPDATE SET name=?2,description=?3,
+         stages_json=?4,version=?6,updated_at_ms=?5
+       WHERE pattern_templates.builtin=1
+         AND pattern_templates.version < ?6",
       params![t.key, t.name, t.description,
-              serde_json::to_string(&t.stages).unwrap(), now],
+              serde_json::to_string(&t.stages).unwrap(), now, t.version],
     ).map_err(|e| e.to_string())?;
   }
   for p in builtin_presets() {
@@ -320,7 +328,7 @@ fn seed(s: &Store) -> Result<(), String> {
 pub fn builtin_commerce_skills() -> Vec<(&'static str, &'static str, &'static str)> {
   vec![
     ("选品分析", "带货选品：人群/痛点/卖点排序/竞品/利润与合规",
-     "选品分析框架：1)目标人群与高频场景；2)核心痛点（一句话）；3)卖点排序只留 3 个且能被画面演示；4)竞品价格与差异；5)价格锚点、佣金与利润空间；6)合规红线：不夸大功效、不虚假承诺。输出推荐/不推荐结论+理由。"),
+     "选品分析框架：1)目标人群与高频场景；2)核心痛点（一句话）；3)卖点排序只留 3 个且能被画面演示；4)竞品价格与差异；5)价格锚点、佣金与利润空间；6)合规红线：不夸大功效、不虚假承诺。输出推荐/不推荐结论+理由。禁止编造未给产品参数，未知标注「待确认」。"),
     ("爆款选题", "带货选题：痛点/对比/场景三角度与前3秒钩子",
      "选题方法：给痛点型、对比型、场景型 3 个角度；每个写前 3 秒钩子（痛点或反差一句话）、目标人群、完播悬念点；推荐 1 个并说明。钩子禁止虚假承诺与绝对化用语。"),
     ("带货剧本", "30-45秒竖屏口播：钩子→演示→证据→价格→行动号召",
@@ -341,7 +349,8 @@ pub fn validate_stages(stages: &[PatternStage]) -> Result<(), String> {
     if st.key.trim().is_empty() || !keys.insert(st.key.clone()) {
       return Err(format!("阶段 key 为空或重复: {}", st.key));
     }
-    if !["task", "verify", "approval", "classify", "extract"]
+    if !["task", "verify", "approval", "classify", "extract",
+          "media_image", "media_video"]
       .contains(&st.kind.as_str()) {
       return Err(format!("阶段 {} kind 不合法: {}", st.key, st.kind));
     }
@@ -493,6 +502,11 @@ pub fn agentos_pattern_delete(
   })
 }
 
+/// 带货全阶段共用约束：禁止编造未给产品参数（实测曾编造
+/// 40 秒现榨/300ml/Type-C 等未提供参数）。
+pub const COMMERCE_NO_FABRICATION: &str =
+  "【硬约束】只使用目标/上游明确给出的商品信息：禁止编造未给出的产品参数   （容量、功率、时长、接口、材质、价格、功效、销量、认证等一律不得臆造）；   未知参数必须标注「待确认」，并在产出末尾列出待确认清单。";
+
 /// 模板阶段展开为任务图节点（纯逻辑，可测）：角色/输入输出/确认门写入契约段。
 pub fn pattern_to_nodes(t: &PatternTemplate) -> Vec<TemplateNode> {
   t.stages.iter().map(|st| TemplateNode {
@@ -500,8 +514,12 @@ pub fn pattern_to_nodes(t: &PatternTemplate) -> Vec<TemplateNode> {
     title: st.title.clone(),
     kind: st.kind.clone(),
     prompt: format!(
-      "{}\n\n[任务契约] 角色槽位：{}；输入：{}；输出：{}；确认门：{}",
-      st.prompt, st.role, st.input_type, st.output_type, st.gate),
+      "{}{}\n\n[任务契约] 角色槽位：{}；输入：{}；输出：{}；确认门：{}",
+      st.prompt,
+      if t.key == "commerce_video" {
+        format!("\n\n{COMMERCE_NO_FABRICATION}")
+      } else { String::new() },
+      st.role, st.input_type, st.output_type, st.gate),
     depends_on: st.depends_on.clone(),
   }).collect()
 }
@@ -901,8 +919,15 @@ mod pattern_tests {
     for role in ["选品", "策划", "编剧", "视觉", "视频", "审核"] {
       assert!(t.stages.iter().any(|s| s.role == role), "缺角色 {role}");
     }
+    // 关键帧/图生视频是真实媒体节点，不是文本 task（Build #17 实测）
+    assert_eq!(t.stages.iter().find(|s| s.key == "keyframe").unwrap().kind,
+               "media_image");
+    assert_eq!(t.stages.iter().find(|s| s.key == "video").unwrap().kind,
+               "media_video");
     // 一键创建目标展开：节点数=阶段数，依赖与契约段齐全
     let nodes = pattern_to_nodes(t);
+    assert!(nodes.iter().all(|n| n.prompt.contains("禁止编造未给出的产品参数")
+      && n.prompt.contains("待确认")), "带货节点缺禁编造约束");
     assert_eq!(nodes.len(), 11);
     assert!(nodes.iter().all(|n| n.prompt.contains("[任务契约]")));
     let store = Store::open_memory().unwrap();
@@ -923,6 +948,29 @@ mod pattern_tests {
       "SELECT COUNT(*) FROM skill_collection_items WHERE collection_id='builtin:commerce-skills'",
       [], |r| r.get(0)).unwrap();
     assert_eq!(items, 4);
+  }
+
+  #[test]
+  fn builtin_template_seed_upgrades_old_version_only() {
+    let store = Store::open_memory().unwrap();
+    ensure_tables(&store).unwrap();
+    // 模拟旧库：带货模板停在 v1（task 文本节点）
+    store.conn.execute(
+      "UPDATE pattern_templates SET version=1, stages_json='[]'
+       WHERE key='commerce_video'", []).unwrap();
+    ensure_tables(&store).unwrap();
+    let upgraded = load_template(&store, "commerce_video").unwrap();
+    assert_eq!(upgraded.version, 2);
+    assert!(upgraded.stages.iter()
+      .any(|s| s.key == "keyframe" && s.kind == "media_image"));
+    // 用户编辑升版后不被种子覆盖
+    store.conn.execute(
+      "UPDATE pattern_templates SET version=3, stages_json='[]'
+       WHERE key='commerce_video'", []).unwrap();
+    ensure_tables(&store).unwrap();
+    let kept = load_template(&store, "commerce_video").unwrap();
+    assert_eq!(kept.version, 3);
+    assert!(kept.stages.is_empty());
   }
 
   #[test]

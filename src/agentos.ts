@@ -11,9 +11,11 @@ void listen<{ title: string; detail: string }>("agentos-failure", (ev) => {
 type Goal = { id: string; title: string; template: string; status: string;
   budgetLimit: number; budgetSpent: number };
 type Node = { id: string; title: string; kind: string; status: string;
-  providerId: string; accountUuid: string; output: string };
+  providerId: string; accountUuid: string; output: string;
+  dependsOn?: string[]; prompt?: string };
 type DispatchItem = { nodeId: string; title: string; kind: string;
-  providerId: string; accountUuid: string; prompt: string; config?: string };
+  providerId: string; accountUuid: string; prompt: string; config?: string;
+  mediaKind?: string };
 type GTrace = { id: string; nodeTitle: string; kind: string; status: string;
   startedAtMs: number; durationMs: number; inputSummary: string;
   outputSummary: string; retries: number; error: string; source: string };
@@ -1876,8 +1878,38 @@ async function refresh(): Promise<void> {
   } catch (e) {
     message = `AgentOS 后端不可用：${String(e)}`;
   }
+  paintPanel();
+}
+
+// 重绘保留输入草稿与焦点（派发中实时刷新不冲掉 providerId/uuid 等已填字段）
+function paintPanel(): void {
   const el = document.getElementById("agentos-panel");
-  if (el) el.innerHTML = panelHtml();
+  if (!el) return;
+  const saved = new Map<string, string>();
+  const checks = new Map<string, boolean>();
+  el.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+    "input[id], textarea[id], select[id]").forEach((i) => {
+    if (i instanceof HTMLInputElement && i.type === "checkbox") {
+      checks.set(i.id, i.checked);
+    } else saved.set(i.id, i.value);
+  });
+  const ae = document.activeElement as HTMLInputElement | null;
+  const focus = ae && el.contains(ae) && ae.id
+    ? { id: ae.id, start: ae.selectionStart, end: ae.selectionEnd } : null;
+  el.innerHTML = panelHtml();
+  el.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+    "input[id], textarea[id], select[id]").forEach((i) => {
+    if (i instanceof HTMLInputElement && i.type === "checkbox") {
+      if (checks.has(i.id)) i.checked = checks.get(i.id)!;
+    } else if (saved.has(i.id)) i.value = saved.get(i.id)!;
+  });
+  if (focus) {
+    const next = document.getElementById(focus.id) as HTMLInputElement | null;
+    if (next) {
+      next.focus();
+      try { next.setSelectionRange(focus.start, focus.end); } catch { /* select */ }
+    }
+  }
 }
 
 function esc(s: string): string {
@@ -2098,18 +2130,49 @@ function filterPanelHtml(full: string): string {
 }
 
 function panelHtml(): string {
+  const statusZh: Record<string, string> = {
+    pending: "待处理", running: "运行中", done: "已完成", failed: "失败",
+    awaiting_approval: "待审批", planned: "已计划", paused: "已暂停",
+    skipped: "已跳过", compensated: "已补偿",
+  };
   const goalRows = goals.map((g) =>
     `<div class="aos-item ${g.id === selected ? "active" : ""}">
        <button class="aos-title" data-agentos-goal="${g.id}">${esc(g.title)}</button>
        <div class="aos-meta"><span class="aos-badge">${esc(g.template)}</span>
-       ${esc(g.status)} · 预算 ${g.budgetSpent}/${g.budgetLimit}</div></div>`).join("");
-  const nodeRows = nodes.map((n) =>
-    `<div class="aos-item"><div class="aos-meta"><strong>${esc(n.title)}</strong>
-     （${esc(n.kind)}）— ${esc(n.status)}
+       ${esc(statusZh[g.status] ?? g.status)} · 预算≈${g.budgetSpent}/${g.budgetLimit}（按已派发节点估算）</div></div>`).join("");
+  const nodeRows = nodes.map((n) => {
+    // 审批节点展示待确认内容全文（上游产出）+ 候选图/视频，不盲批
+    let approvalHtml = "";
+    if (n.status === "awaiting_approval") {
+      const upstream = (n.dependsOn ?? [])
+        .map((id) => nodes.find((u) => u.id === id)).filter(Boolean) as Node[];
+      const content = upstream.length
+        ? upstream.map((u) => `【${u.title}】\n${u.output || "（上游尚无产出）"}`).join("\n\n")
+        : (n.prompt ?? "");
+      const urls = content.match(/https?:\/\/[^\s"'<>）)]+/g) ?? [];
+      const imgs = urls.filter((u) => /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(u));
+      const vids = urls.filter((u) => /\.(mp4|mov|webm)(\?|$)/i.test(u));
+      approvalHtml = `<div class="aos-meta"><strong>待确认内容：</strong></div>
+        <pre class="aos-meta" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(content)}</pre>
+        ${imgs.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${imgs.map((u) =>
+          `<img src="${esc(u)}" style="width:120px;height:120px;object-fit:cover;border-radius:6px" />`).join("")}</div>` : ""}
+        ${vids.map((u) => `<video src="${esc(u)}" controls style="max-width:240px"></video>`).join("")}
+        ${n.title.includes("选图") && !imgs.length
+          ? `<div class="aos-meta" style="color:#f87171">无候选图：上游尚未产出图片链接/附件，不要盲目批准；先重跑关键帧出图节点。</div>` : ""}`;
+    }
+    return `<div class="aos-item"><div class="aos-meta"><strong>${esc(n.title)}</strong>
+     （${esc(n.kind)}）— ${esc(statusZh[n.status] ?? n.status)}
      ${n.status === "awaiting_approval"
        ? `<button class="aos-btn primary" data-agentos-approve="${n.id}">批准</button>` : ""}
      <button class="aos-btn" data-agentos-rerun="${n.id}">从此节点重跑</button>
-     </div>${n.output ? `<div class="aos-meta">${esc(n.output.slice(0, 300))}</div>` : ""}</div>`).join("");
+     </div>${approvalHtml}
+     ${n.output && n.status !== "awaiting_approval"
+       ? `<div class="aos-meta">${esc(n.output.slice(0, 300))}</div>
+          ${n.output.length > 300
+            ? `<details><summary class="aos-meta">产出全文</summary>
+               <pre class="aos-meta" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(n.output)}</pre></details>` : ""}`
+       : ""}</div>`;
+  }).join("");
   const full = `
   <div class="aos-wrap">
     ${message ? `<div class="aos-msg">${esc(message)}</div>` : ""}
@@ -2459,6 +2522,8 @@ function panelHtml(): string {
         placeholder="新目标标题（用下方模板一键建目标）" />
       <input class="aos-input" id="agentos-pattern-budget" type="number" style="width:110px"
         placeholder="预算上限" value="10" /></div>
+      <div class="aos-row"><textarea class="aos-input" id="agentos-pattern-input" rows="3" style="flex:1"
+        placeholder="目标详情（带货必填商品信息：名称/价格/规格/目标人群/主卖点/合规红线；未填的参数下游不得编造，标注待确认）"></textarea></div>
       <div class="aos-grid">${patternTpls.map((t) => `<div class="aos-item"><div class="aos-meta">
         <strong>${esc(t.name)}</strong> <span class="aos-badge">${esc(t.key)}</span>
         v${t.version}${t.builtin ? " · 预置" : ""}<br/>${esc(t.description)}<br/>
@@ -10737,7 +10802,9 @@ export function renderAgentosTab(view?: AgentosPanelView): string {
 }
 
 
-type SnapMsg = { role: string; content: string; status: string; createdAtMs: number; error?: string | null };
+type SnapMsg = { role: string; content: string; status: string; createdAtMs: number;
+  error?: string | null;
+  media?: { kind: string; url: string; localPath?: string | null }[] };
 type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[] };
 
 async function waitReply(providerId: string, uuid: string, sinceMs: number,
@@ -10751,16 +10818,27 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number,
   for (;;) {
     await new Promise((r) => setTimeout(r, 3000));
     const snap = await invoke<Snap>("get_manager_state").catch(() => null);
-    const chat = snap?.cueDirectChats?.find(
-      (c) => (c.providerId ?? "") === providerId && c.accountUuid === uuid);
+    const chat = snap?.cueDirectChats?.find((c) =>
+      c.accountUuid === uuid
+      && ((c.providerId ?? "") === providerId || !c.providerId));
     const since = chat?.messages.filter(
       (m) => m.role === "assistant" && m.createdAtMs >= sinceMs) ?? [];
     const failed = since.filter((m) => ["error", "needs_auth"].includes(m.status)).pop();
     if (failed) {
-      throw new Error(`account_error:账号派发失败：${failed.error || failed.content || failed.status}`);
+      throw new Error(failed.status === "needs_auth"
+        ? `account_error:账号 ${providerId} 登录已失效（needs_auth），请重新登录后重试`
+        : `account_error:账号派发失败：${failed.error || failed.content || failed.status}`);
     }
-    const msg = since.filter((m) => m.content.trim()).pop();
-    if (msg && !["streaming", "pending", "sending", "queued", "waiting_approval"].includes(msg.status)) return msg.content;
+    if (since.some((m) => m.status === "waiting_approval")) {
+      throw new Error(`account_error:账号 ${providerId} 等待授权确认（waiting_approval），请到该账号会话处理后重试`);
+    }
+    const msg = since.filter((m) =>
+      m.content.trim() || (m.media?.length ?? 0) > 0).pop();
+    if (msg && !["streaming", "pending", "sending", "queued"].includes(msg.status)) {
+      const mediaUrls = (msg.media ?? []).map((a) => a.url).filter(Boolean);
+      return mediaUrls.length
+        ? `${msg.content}\n【媒体附件】\n${mediaUrls.join("\n")}` : msg.content;
+    }
     if (msg && msg.content !== lastContent) {
       lastContent = msg.content;
       lastChange = Date.now();
@@ -10798,6 +10876,19 @@ export async function dispatchGoal(goalId: string, providerId: string, accountUu
 async function dispatchAll(): Promise<void> {
   if (!selected || dispatching) return;
   dispatching = true;
+  // 派发中实时刷新节点/预算状态（轻量：只拉目标+节点，保留输入草稿），
+  // 不等整轮结束才显示运行中（Build #17 计划卡状态滞后）
+  const liveTimer = setInterval(() => {
+    if (!selected) return;
+    void Promise.allSettled([
+      invoke<Goal[]>("agentos_list_goals"),
+      invoke<Node[]>("agentos_list_nodes", { goalId: selected }),
+    ]).then(([g, n]) => {
+      if (g.status === "fulfilled") goals = g.value;
+      if (n.status === "fulfilled") nodes = n.value;
+      paintPanel();
+    });
+  }, 3000);
   try {
     const providerId = dispatchOverride?.providerId || (document.getElementById("agentos-provider") as HTMLInputElement)?.value.trim();
     const accountUuid = dispatchOverride?.accountUuid || (document.getElementById("agentos-account") as HTMLInputElement)?.value.trim();
@@ -10897,6 +10988,7 @@ async function dispatchAll(): Promise<void> {
     message = `派发中断：${String(e)}`;
     notifyFailure(String(e).includes("预算") ? "AgentOS 目标预算熔断" : "AgentOS 目标派发失败", String(e));
   } finally {
+    clearInterval(liveTimer);
     dispatching = false;
     await refresh();
   }
@@ -11010,8 +11102,8 @@ async function dispatchWithFailover(
     const uuid = (attempt === 0 && routed?.accountUuid)
       || acc?.accountUuid || item.accountUuid || fallbackUuid;
     if (!pid || !uuid) {
-      recordTrace("failed", "", "未指派账号且账号池为空", failures.length);
-      throw new Error("未指派账号且账号池为空");
+      failures.push("未指派账号且账号池为空：请填派发 providerId+uuid 或把账号加入账号池后重跑");
+      break;
     }
     if (acc) tried.add(acc.id);
     // 每次账号尝试发送计一步（故障转移换号也计）
@@ -11137,7 +11229,7 @@ async function dispatchWithFailover(
         }
         if (ev.action === "circuit_break") {
           await invoke("agentos_complete_node",
-            { nodeId: item.nodeId, output: reply, cost: 0, passed: false });
+            { nodeId: item.nodeId, output: reply, cost: 1, passed: false });
           recordTrace("failed", reply,
             `Rubric 迭代达上限熔断（${ev.total} 分）`, failures.length);
           message = `节点「${item.title}」Rubric 返工达上限已熔断标失败`;
@@ -11194,6 +11286,25 @@ async function dispatchWithFailover(
           return;
         }
       }
+      // 真实媒体节点：回复必须含图片/视频链接或附件，否则明确失败，
+      // 节点不得以纯文字假装完成（Build #17 关键帧/图生视频问题）
+      let mediaUrls: string[] = [];
+      if (item.mediaKind) {
+        const allUrls = reply.match(/https?:\/\/[^\s"'<>）)]+/g) ?? [];
+        const ext = item.mediaKind === "image"
+          ? /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i
+          : /\.(mp4|mov|webm|m3u8)(\?|$)/i;
+        mediaUrls = allUrls.filter((u) => ext.test(u));
+        if (!mediaUrls.length && reply.includes("【媒体附件】")) {
+          mediaUrls = allUrls; // 附件链接无扩展名时以附件段为准
+        }
+        if (!mediaUrls.length) {
+          throw new Error(
+            `media_missing:节点「${item.title}」未生成真实${item.mediaKind === "image" ? "图片" : "视频"}：` +
+            `账号回复未包含${item.mediaKind === "image" ? "图片" : "视频"}链接/附件（只有文字）。` +
+            `该账号可能不支持生成，请换生图/视频账号后从此节点重跑。回复摘要：${reply.slice(0, 120)}`);
+        }
+      }
       const passed = item.kind !== "verify" || /通过|pass/i.test(reply);
       // 第十一轮用量与实验结果落账
       await invoke("agentos_token_budget_record",
@@ -11205,9 +11316,13 @@ async function dispatchWithFailover(
             score: rubricTotal ?? (passed ? 100 : 0), passed })
           .catch(() => {});
       }
+      const finalOutput = mediaUrls.length
+        ? `【生成${item.mediaKind === "image" ? "图片" : "视频"}】\n${mediaUrls.join("\n")}\n\n${output}`
+        : output;
+      // 预算按已派发节点计 1 次调用（估算），不再恒为 0
       await invoke("agentos_complete_node",
-        { nodeId: item.nodeId, output, cost: 0, passed });
-      recordTrace(passed ? "done" : "failed", output, "", failures.length);
+        { nodeId: item.nodeId, output: finalOutput, cost: 1, passed });
+      recordTrace(passed ? "done" : "failed", finalOutput, "", failures.length);
       return;
     } catch (e) {
       const msg = String(e);
@@ -11255,6 +11370,12 @@ async function dispatchWithFailover(
     await invoke("agentos_node_timeout_report",
       { nodeId: item.nodeId, reason: lastTimeout.reason,
         partialOutput: lastTimeout.partial }).catch(() => {});
+  } else {
+    // 全部尝试失败：节点明确标失败（保留错误信息，可从此节点重跑），
+    // 不悬在 running、不假装完成；预算按已派发估算计 1
+    await invoke("agentos_complete_node",
+      { nodeId: item.nodeId, cost: 1, passed: false,
+        output: `失败：${failures.join(" | ")}` }).catch(() => {});
   }
   recordTrace("failed", "", failures.join(" | "), failures.length);
   throw new Error(`全部账号派发失败：${failures.join(" | ")}`);
@@ -16621,8 +16742,14 @@ document.addEventListener("click", (ev) => {
   if (t.dataset.agentosPatternGoal) {
     const title = val("agentos-pattern-title");
     if (!title) { message = "先填新目标标题"; void refresh(); return; }
+    const detail = val("agentos-pattern-input");
+    if (t.dataset.agentosPatternGoal === "commerce_video" && !detail) {
+      message = "带货目标先填商品详情（名称/价格/规格/人群/卖点/合规红线），否则下游会编造参数";
+      void refresh(); return;
+    }
     show(invoke("agentos_pattern_create_goal", {
-      key: t.dataset.agentosPatternGoal, title, input: title,
+      key: t.dataset.agentosPatternGoal, title,
+      input: detail || title,
       budgetLimit: Number(val("agentos-pattern-budget")) || 10,
     }), "已从模板建目标（任务图已展开）");
   }
