@@ -2149,14 +2149,19 @@ function panelHtml(): string {
       const content = upstream.length
         ? upstream.map((u) => `【${u.title}】\n${u.output || "（上游尚无产出）"}`).join("\n\n")
         : (n.prompt ?? "");
-      const urls = content.match(/https?:\/\/[^\s"'<>）)]+/g) ?? [];
+      const urls = [...(content.match(/https?:\/\/[^\s"'<>）)]+/g) ?? []),
+        ...(content.match(/cache:[A-Za-z0-9._-]+/g) ?? [])];
       const imgs = urls.filter((u) => /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(u));
       const vids = urls.filter((u) => /\.(mp4|mov|webm)(\?|$)/i.test(u));
       approvalHtml = `<div class="aos-meta"><strong>待确认内容：</strong></div>
         <pre class="aos-meta" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(content)}</pre>
         ${imgs.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${imgs.map((u) =>
-          `<img src="${esc(u)}" style="width:120px;height:120px;object-fit:cover;border-radius:6px" />`).join("")}</div>` : ""}
-        ${vids.map((u) => `<video src="${esc(u)}" controls style="max-width:240px"></video>`).join("")}
+          u.startsWith("cache:")
+            ? `<img data-cache-file="${esc(u.slice(6))}" style="width:120px;height:120px;object-fit:cover;border-radius:6px" />`
+            : `<img src="${esc(u)}" style="width:120px;height:120px;object-fit:cover;border-radius:6px" />`).join("")}</div>` : ""}
+        ${vids.map((u) => u.startsWith("cache:")
+          ? `<video data-cache-file="${esc(u.slice(6))}" controls style="max-width:240px"></video>`
+          : `<video src="${esc(u)}" controls style="max-width:240px"></video>`).join("")}
         ${n.title.includes("选图") && !imgs.length
           ? `<div class="aos-meta" style="color:#f87171">无候选图：上游尚未产出图片链接/附件，不要盲目批准；先重跑关键帧出图节点。</div>` : ""}`;
     }
@@ -10834,19 +10839,41 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number,
     }
     const msg = since.filter((m) =>
       m.content.trim() || (m.media?.length ?? 0) > 0).pop();
-    if (msg && !["streaming", "pending", "sending", "queued"].includes(msg.status)) {
-      const mediaUrls = (msg.media ?? []).map((a) => a.url).filter(Boolean);
-      return mediaUrls.length
-        ? `${msg.content}\n【媒体附件】\n${mediaUrls.join("\n")}` : msg.content;
+    // 媒体收集（Build18 根因修复）：Muse 生图媒体挂在同轮多条 assistant
+    // 消息上，且落盘 media_cache 后 url 被清空、只剩 localPath。旧版只取
+    // 最后一条消息的 url → 12 张真图回填 0 张报 media_missing。
+    // 现聚合本轮全部消息：http/data url 直用，localPath 转 cache: 引用
+    // （与 main.ts data-cache-file 水合一致），去重。
+    const mediaRefs: string[] = [];
+    for (const m of since) {
+      for (const a of m.media ?? []) {
+        const ref = a.url?.trim()
+          ? a.url.trim()
+          : a.localPath?.trim() ? `cache:${a.localPath.trim()}` : "";
+        if (ref && !mediaRefs.includes(ref)) mediaRefs.push(ref);
+      }
     }
-    if (msg && msg.content !== lastContent) {
-      lastContent = msg.content;
+    const sig = `${msg?.content ?? ""}|${mediaRefs.join(",")}`;
+    if (sig !== lastContent) {
+      lastContent = sig;
       lastChange = Date.now();
+    }
+    const done = msg && !["streaming", "pending", "sending", "queued"]
+      .includes(msg.status);
+    // 媒体已生成且 45 秒无新增（账号可能仍挂 streaming）：带媒体返回，
+    // 不再空等到 run_timeout 把已生成图片丢掉。
+    const mediaStable = mediaRefs.length > 0
+      && Date.now() - lastChange >= 45000;
+    if (msg && (done || mediaStable)) {
+      return mediaRefs.length
+        ? `${msg.content}\n【媒体附件】\n${mediaRefs.join("\n")}` : msg.content;
     }
     const elapsed = (Date.now() - started) / 1000;
     if (timeoutSecs > 0 && elapsed >= timeoutSecs) {
       const e = new Error(`run_timeout:等待账号回复超过总时长 ${timeoutSecs} 秒`);
-      (e as Error & { partial?: string }).partial = lastContent;
+      (e as Error & { partial?: string }).partial = mediaRefs.length
+        ? `${msg?.content ?? ""}\n【媒体附件】\n${mediaRefs.join("\n")}`
+        : (msg?.content ?? "");
       throw e;
     }
     if (idleSecs > 0 && (Date.now() - lastChange) / 1000 >= idleSecs) {
@@ -11290,7 +11317,11 @@ async function dispatchWithFailover(
       // 节点不得以纯文字假装完成（Build #17 关键帧/图生视频问题）
       let mediaUrls: string[] = [];
       if (item.mediaKind) {
-        const allUrls = reply.match(/https?:\/\/[^\s"'<>）)]+/g) ?? [];
+        const allUrls = [
+          ...(reply.match(/https?:\/\/[^\s"'<>）)]+/g) ?? []),
+          ...(reply.match(/cache:[A-Za-z0-9._-]+/g) ?? []),
+          ...(reply.match(/data:(?:image|video)\/[^\s"'<>）)]+/g) ?? []),
+        ];
         const ext = item.mediaKind === "image"
           ? /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i
           : /\.(mp4|mov|webm|m3u8)(\?|$)/i;

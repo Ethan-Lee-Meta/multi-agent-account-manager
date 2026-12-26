@@ -189,12 +189,15 @@ function nodeHtml(n: CNode): string {
     const imgs = upstream.flatMap((u) => [
       ...u.candidates,
       ...(u.output.match(/https?:\/\/[^\s"'<>）)]+/g) ?? []),
+      ...(u.output.match(/cache:[A-Za-z0-9._-]+/g) ?? []),
     ]).filter((c, i, arr) => arr.indexOf(c) === i
       && /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(c));
     confirmHtml = imgs.length
       ? `<div style="font-size:11px;color:#fbbf24">候选图 ${imgs.length} 张（在上游出图节点点选采用版本）：</div>
          <div style="display:flex;gap:4px;flex-wrap:wrap">${imgs.map((c) =>
-           `<img src="${esc(c)}" style="width:56px;height:56px;object-fit:cover;border-radius:4px" />`).join("")}</div>`
+           c.startsWith("cache:")
+             ? `<img data-cache-file="${esc(c.slice(6))}" style="width:56px;height:56px;object-fit:cover;border-radius:4px" />`
+             : `<img src="${esc(c)}" style="width:56px;height:56px;object-fit:cover;border-radius:4px" />`).join("")}</div>`
       : `<div style="font-size:11px;color:#f87171">无候选图：上游尚未产出图片链接/附件，先运行上游出图节点，不要盲目确认。</div>`;
   }
   return `<div class="canvas-node" data-canvas-node="${n.id}"
@@ -708,12 +711,20 @@ async function waitReplyFull(
     }
     const msg = since.filter((m) =>
       m.content.trim() || (m.media?.length ?? 0) > 0).pop();
+    // 同 agentos.ts：聚合本轮全部消息媒体，localPath 转 cache: 引用
+    // （Muse 落盘后 url 清空，旧版只取最后一条 url 会丢真图）。
+    const mediaRefs: string[] = [];
+    for (const m of since) {
+      for (const a of m.media ?? []) {
+        const ref = a.url?.trim()
+          ? a.url.trim()
+          : a.localPath?.trim() ? `cache:${a.localPath.trim()}` : "";
+        if (ref && !mediaRefs.includes(ref)) mediaRefs.push(ref);
+      }
+    }
     if (msg && !["streaming", "pending", "sending", "queued"]
       .includes(msg.status)) {
-      return {
-        content: msg.content,
-        mediaUrls: (msg.media ?? []).map((a) => a.url).filter(Boolean),
-      };
+      return { content: msg.content, mediaUrls: mediaRefs };
     }
     if (label && i > 0 && i % 5 === 0) {
       message = `${label}：等待账号 ${providerId} 回复已 ${(i + 1) * 3} 秒（最长 360 秒）…`;

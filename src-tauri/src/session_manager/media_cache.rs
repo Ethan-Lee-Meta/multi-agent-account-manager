@@ -579,11 +579,11 @@ impl SessionManager {
     }
     let cache_dir = app_data_dir.join("media_cache");
     let _ = std::fs::create_dir_all(&cache_dir);
-    let mut out = Vec::with_capacity(items.len().min(10));
+    let mut out = Vec::with_capacity(items.len().min(16));
     let mut wrote_file = false;
 
     if provider_id.is_muse() {
-      for dropped in items.iter().skip(10) {
+      for dropped in items.iter().skip(16) {
         if let Some(raw_tmp) = dropped.url.trim().strip_prefix("muse-temp://") {
           if let Some(tmp_path) = Self::resolve_safe_muse_temp_path(raw_tmp) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -592,7 +592,7 @@ impl SessionManager {
       }
     }
 
-    for mut item in items.into_iter().take(10) {
+    for mut item in items.into_iter().take(16) {
       if item.local_path.as_ref().is_some_and(|p| !p.is_empty()) {
         out.push(item);
         continue;

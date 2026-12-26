@@ -93,13 +93,16 @@ pub struct PendingApproval {
   pub media_urls: Vec<String>,
 }
 
-/// 从文本提取 http(s) 链接（纯逻辑，去重保序）。
+/// 从文本提取 http(s) 链接与 cache: 本地媒体引用（纯逻辑，去重保序）。
+/// Muse 生图落盘 media_cache 后节点产出以 cache:<file> 引用（Build18）。
 pub fn extract_urls(text: &str) -> Vec<String> {
   let mut out: Vec<String> = Vec::new();
   for tok in text.split(|c: char| c.is_whitespace()
     || "()[]<>\"'，。；、".contains(c)) {
     let t = tok.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-    if (t.starts_with("https://") || t.starts_with("http://"))
+    if ((t.starts_with("https://") || t.starts_with("http://"))
+      || (t.starts_with("cache:") && t.len() > 10
+        && t[6..].chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))))
       && t.len() > 10 && !out.iter().any(|x| x == t) {
       out.push(t.to_string());
     }
@@ -1178,6 +1181,8 @@ mod tests {
     assert!(pa.content.contains("候选图"), "{}", pa.content);
     assert_eq!(pa.media_urls, vec!["https://cdn.example.com/1.png"]);
     assert_eq!(extract_urls("a https://x.example/1.png, b https://x.example/1.png").len(), 1);
+    assert_eq!(extract_urls("图 cache:abc123.png 与 cache:abc123.png"),
+      vec!["cache:abc123.png"]);
   }
 
   #[test]

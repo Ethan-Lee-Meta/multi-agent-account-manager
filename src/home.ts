@@ -28,7 +28,7 @@ type Acceptance = { goalId: string; template?: string;
   rows: { criterion: string; evidence: string; status: string }[] };
 type SnapMsg = { role: string; content: string; status: string; createdAtMs: number;
   error?: string | null;
-  media?: { kind: string; url: string }[] };
+  media?: { kind: string; url: string; localPath?: string | null }[] };
 type Snap = {
   accounts?: Account[];
   cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[];
@@ -413,8 +413,12 @@ function approvalsHtml(): string {
       <div class="aos-meta"><strong>待确认内容：</strong></div>
       <pre class="home-pre">${esc(p.content || "（上游尚无产出，确认前请先检查上游节点）")}</pre>
       ${imgs.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${imgs.map((u) =>
-        `<img src="${esc(u)}" style="width:140px;height:140px;object-fit:cover;border-radius:6px" />`).join("")}</div>` : ""}
-      ${vids.map((u) => `<video src="${esc(u)}" controls style="max-width:280px"></video>`).join("")}
+        u.startsWith("cache:")
+          ? `<img data-cache-file="${esc(u.slice(6))}" style="width:140px;height:140px;object-fit:cover;border-radius:6px" />`
+          : `<img src="${esc(u)}" style="width:140px;height:140px;object-fit:cover;border-radius:6px" />`).join("")}</div>` : ""}
+      ${vids.map((u) => u.startsWith("cache:")
+        ? `<video data-cache-file="${esc(u.slice(6))}" controls style="max-width:280px"></video>`
+        : `<video src="${esc(u)}" controls style="max-width:280px"></video>`).join("")}
       ${p.title.includes("选图") && !imgs.length
         ? `<div class="home-error">无候选图：上游关键帧节点尚未产出图片链接/附件，不要盲目批准；先重跑出图节点。</div>` : ""}
       <span class="aos-row">
@@ -551,7 +555,15 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number): Pro
     const msg = since.filter((m) =>
       m.content.trim() || (m.media?.length ?? 0) > 0).pop();
     if (msg && !["streaming", "pending", "sending", "queued"].includes(msg.status)) {
-      const mediaUrls = (msg.media ?? []).map((a) => a.url).filter(Boolean);
+      const mediaUrls: string[] = [];
+      for (const m of since) {
+        for (const a of m.media ?? []) {
+          const ref = a.url?.trim()
+            ? a.url.trim()
+            : a.localPath?.trim() ? `cache:${a.localPath.trim()}` : "";
+          if (ref && !mediaUrls.includes(ref)) mediaUrls.push(ref);
+        }
+      }
       return mediaUrls.length
         ? `${msg.content}\n【媒体附件】\n${mediaUrls.join("\n")}` : msg.content;
     }
