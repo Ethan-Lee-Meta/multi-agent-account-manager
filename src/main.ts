@@ -1169,9 +1169,14 @@ async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
   return blobUrl;
 }
 
+// cache 引用可能是文件名或完整 localPath，后端只收文件名，取 basename
+function normalizeCacheFile(raw: string): string {
+  return raw.trim().split(/[\\/]/).pop() ?? raw.trim();
+}
+
 function hydrateCachedMediaElements(): void {
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
-    const cacheFile = el.dataset.cacheFile;
+    const cacheFile = el.dataset.cacheFile ? normalizeCacheFile(el.dataset.cacheFile) : "";
     if (!cacheFile) return;
     if (
       (el instanceof HTMLImageElement ||
@@ -1203,6 +1208,29 @@ function hydrateCachedMediaElements(): void {
     }
   });
 }
+
+// 子面板（审批/首页/画布）异步 innerHTML 重绘不走主 render，
+    // 靠 MutationObserver 兜底水合新插入的 cache 图/视频，避免空白只显 alt。
+let cacheHydrateObserver: MutationObserver | null = null;
+let cacheHydrateQueued = false;
+function ensureCacheHydrateObserver(): void {
+  if (cacheHydrateObserver || typeof MutationObserver === "undefined") return;
+  cacheHydrateObserver = new MutationObserver((mutations) => {
+    const hasCache = mutations.some((m) =>
+      Array.from(m.addedNodes).some((n) =>
+        n instanceof HTMLElement &&
+        (n.hasAttribute("data-cache-file") ||
+          n.querySelector("[data-cache-file]") !== null)));
+    if (!hasCache || cacheHydrateQueued) return;
+    cacheHydrateQueued = true;
+    requestAnimationFrame(() => {
+      cacheHydrateQueued = false;
+      hydrateCachedMediaElements();
+    });
+  });
+  cacheHydrateObserver.observe(document.documentElement, { childList: true, subtree: true });
+}
+ensureCacheHydrateObserver();
 
 function formatFileBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return "";

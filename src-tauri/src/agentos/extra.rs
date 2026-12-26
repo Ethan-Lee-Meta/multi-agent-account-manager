@@ -607,12 +607,23 @@ pub async fn agentos_dispatch_plan(
             super::round10::spec_anchor_context(s, &goal_id),
             super::round10::magentic_context(s, &goal_id)))
         }).unwrap_or_default();
+        // 镜头范围变量 shot_range（目标变量，可在变量面板改，如 "1-6"/"3"）；
+        // 未设置默认镜头 1-6，避免只复用选定的镜头 7 关键帧生成一段。
+        let shot_range = vars.get("shot_range").map(|v| v.trim().to_string())
+          .filter(|v| !v.is_empty()).unwrap_or_else(|| "1-6".into());
+        let video_instruction = format!(
+          "\n\n【媒体生成·逐镜头】本次生成镜头范围：镜头 {shot_range}。\
+           请按分镜表逐镜头生成视频（不要只给提示词或分镜文字）：\
+           范围内每个镜头各生成一段，逐段标注「镜头N」并给出视频链接或以视频附件返回；\
+           能拼接时另给拼接成片，不能拼接时分段产出并说明顺序。\
+           上游选定关键帧（如镜头 7 候选）只作商品外观/画风锚点参考，\
+           不得只复用该镜头、不得跳过范围内镜头；每段商品清晰、竖屏 9:16、\
+           镜头运动与口播节奏匹配。缺某镜头关键帧时按分镜提示词补生成该镜头画面再动起来，并注明。");
         let media_instruction = match media_kind {
           "image" => "\n\n【媒体生成】请直接生成图片（不要只给提示词或文字描述），\
-                      生成后给出图片链接或以图片附件返回；每镜头至少 2 张候选。",
-          "video" => "\n\n【媒体生成】请用上游选定关键帧直接生成视频\
-                      （不要只给提示词或分镜文字），生成后给出视频链接或以视频附件返回。",
-          _ => "",
+                      生成后给出图片链接或以图片附件返回；每镜头至少 2 张候选。".to_string(),
+          "video" => video_instruction,
+          _ => String::new(),
         };
         let commerce_constraint = if goal_template == "commerce_video" {
           format!("\n\n{}", super::patterns::COMMERCE_NO_FABRICATION)
