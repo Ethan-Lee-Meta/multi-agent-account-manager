@@ -98,7 +98,19 @@ function paint(): void {
   if (!el) return;
   const ae = document.activeElement as HTMLInputElement | null;
   const focusId = ae && el.contains(ae) && ae.id ? ae.id : "";
+  // 自动刷新保持滚动：画布横滚 + 页面纵滚，刷新后还原（Build21 实测跳动）
+  const board = el.querySelector<HTMLElement>(".fc-board");
+  const bx = board?.scrollLeft ?? 0;
+  const scrollers: [HTMLElement, number][] = [];
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    if (p.scrollTop > 0) scrollers.push([p, p.scrollTop]);
+  }
+  const winY = window.scrollY;
   el.innerHTML = html();
+  const nb = el.querySelector<HTMLElement>(".fc-board");
+  if (nb && bx) nb.scrollLeft = bx;
+  for (const [p, y] of scrollers) p.scrollTop = y;
+  if (winY) window.scrollTo(0, winY);
   if (focusId) document.getElementById(focusId)?.focus();
 }
 
@@ -224,7 +236,11 @@ function stageCard(def: StageDef, idx: number, stageNodes: Node[],
         <button class="fc-btn" data-fc-reject="${esc(approval.nodeId)}" type="button">否决</button>
         <button class="fc-btn primary" data-fc-approve="${esc(approval.nodeId)}" type="button">
           ${def.key === "image" ? "确认此图" : "确认通过"} ✓</button>`
-      : state === "failed" ? `<span class="fc-meta">失败，可重新派发</span>`
+      : state === "failed" ? `
+        <span class="fc-meta">此步失败</span>
+        <button class="fc-btn" data-fc-retry="${def.key}" type="button" ${busy ? "disabled" : ""}>↻ 重试此步</button>
+        <button class="fc-btn primary" data-fc-retry-other="${def.key}" type="button" ${busy ? "disabled" : ""}
+          title="换一个在线账号重试">换账号重试</button>`
       : `<span class="fc-meta">${stageNodes.length
           ? stageNodes.map((n) => esc(n.title)).join(" · ")
           : "模板铺开后自动执行"}</span>`}
@@ -442,6 +458,34 @@ async function dispatch(): Promise<void> {
   }
 }
 
+async function retryStage(stageKey: string, switchAccount: boolean): Promise<void> {
+  const g = goal();
+  error = ""; notice = "";
+  if (!g) { error = "无当前目标"; paint(); return; }
+  const def = stagesFor(g.template).find((d) => d.key === stageKey);
+  const failed = nodes.filter((n) => ["failed", "rejected"].includes(n.status)
+    && def?.match.some((m) => n.title.includes(m)));
+  if (!failed.length) { error = "该步没有失败节点"; paint(); return; }
+  if (switchAccount) {
+    const cur = account();
+    const online = accounts.filter((a) => a.authState === "authenticated");
+    const next = online.find((a) => a.uuid !== cur?.uuid);
+    if (!next) { error = "没有其他在线账号可换，先登录另一个账号再试"; paint(); return; }
+    accountKey = `${next.providerId}|${next.uuid}`;
+    notice = `已换到 ${next.providerId} 账号重试。`;
+  }
+  busy = "dispatch"; paint();
+  try {
+    for (const n of failed) await invoke("agentos_retry_node", { nodeId: n.id });
+    busy = "";
+    await dispatch();
+  } catch (e) {
+    error = String(e);
+  } finally {
+    busy = ""; paint();
+  }
+}
+
 async function decide(nodeId: string, approved: boolean): Promise<void> {
   error = ""; notice = "";
   try {
@@ -522,6 +566,10 @@ document.addEventListener("click", (ev) => {
     }
     paint(); return;
   }
+  const retryOther = t.closest<HTMLElement>("[data-fc-retry-other]");
+  if (retryOther) { void retryStage(retryOther.dataset.fcRetryOther!, true); return; }
+  const retry = t.closest<HTMLElement>("[data-fc-retry]");
+  if (retry) { void retryStage(retry.dataset.fcRetry!, false); return; }
   const approve = t.closest<HTMLElement>("[data-fc-approve]");
   if (approve) { void decide(approve.dataset.fcApprove!, true); return; }
   const reject = t.closest<HTMLElement>("[data-fc-reject]");

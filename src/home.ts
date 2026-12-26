@@ -422,13 +422,13 @@ function approvalsHtml(): string {
       <span class="aos-meta">目标：${esc(p.goalTitle)}（${esc(templateLabel(p.template))}）</span>
       <div class="aos-meta"><strong>待确认内容：</strong></div>
       <pre class="home-pre">${esc(p.content || "（上游尚无产出，确认前请先检查上游节点）")}</pre>
-      ${imgs.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${imgs.map((u) =>
+      ${imgs.length ? `<div class="home-approval-thumbs">${imgs.map((u) =>
         u.startsWith("cache:")
-          ? `<img data-cache-file="${esc(u.slice(6))}" style="width:140px;height:140px;object-fit:cover;border-radius:6px" />`
-          : `<img src="${esc(u)}" style="width:140px;height:140px;object-fit:cover;border-radius:6px" />`).join("")}</div>` : ""}
+          ? `<img class="home-approval-thumb" data-cache-file="${esc(u.slice(6))}" alt="候选图" />`
+          : `<img class="home-approval-thumb" src="${esc(u)}" alt="候选图" />`).join("")}</div>` : ""}
       ${vids.map((u) => u.startsWith("cache:")
-        ? `<video data-cache-file="${esc(u.slice(6))}" controls style="max-width:280px"></video>`
-        : `<video src="${esc(u)}" controls style="max-width:280px"></video>`).join("")}
+        ? `<video class="home-approval-video" data-cache-file="${esc(u.slice(6))}" controls></video>`
+        : `<video class="home-approval-video" src="${esc(u)}" controls></video>`).join("")}
       ${p.title.includes("选图") && !imgs.length
         ? `<div class="home-error">无候选图：上游关键帧节点尚未产出图片链接/附件，不要盲目批准；先重跑出图节点。</div>` : ""}
       <span class="aos-row">
@@ -810,7 +810,7 @@ document.addEventListener("click", (ev) => {
     const go = (tab: string, panelView?: string) =>
       window.dispatchEvent(new CustomEvent("agentos-nav", { detail: { tab, panelView, key: navKey } }));
     if (navKey === "accounts") go("chats");
-    else if (navKey === "canvas") go("canvas");
+    else if (navKey === "canvas") { view = "home"; homeMode = "canvas"; go("home"); paint(); void refresh(); }
     // 独立视图：右侧只显示对应内容页，不滚动定位长页锚点
     else if (navKey === "projects" || navKey === "goals" || navKey === "skills"
       || navKey === "kb" || navKey === "automation") go("agentos", navKey);

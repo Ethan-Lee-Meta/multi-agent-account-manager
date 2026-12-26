@@ -1012,6 +1012,15 @@
     "allow-agentos-safety-set",
     "allow-agentos-plan-parse",
     "allow-agentos-research-create",
-    "allow-agentos-research-acceptance"
+    "allow-agentos-research-acceptance",
+    "allow-get-desktop-queue-status",
+    "allow-read-clipboard-image",
+    "allow-convert-heic-to-jpeg",
+    "allow-record-client-diagnostic-log",
+    "allow-build-diagnostic-preview",
+    "allow-export-diagnostic-bundle",
+    "allow-submit-diagnostic-report",
+    "allow-agentos-select-take",
+    "allow-agentos-retry-node"
   ]
 }

@@ -661,6 +661,27 @@ pub fn agentos_select_take(
   })
 }
 
+/// 失败节点显式重试：failed/rejected 节点回 pending 等待重新派发，
+/// 下游未完成节点不受影响；已完成节点拒绝（防误重跑）。记事件审计。
+#[tauri::command]
+pub fn agentos_retry_node(app: AppHandle, node_id: String) -> Result<(), String> {
+  with_store(&app, |s| {
+    let (goal_id, status): (String, String) = s
+      .conn
+      .query_row("SELECT goal_id,status FROM task_nodes WHERE id=?1",
+        params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))
+      .map_err(|_| "节点不存在".to_string())?;
+    if !["failed", "rejected"].contains(&status.as_str()) {
+      return Err(format!("节点状态 {status} 不可重试（仅失败节点可重试）"));
+    }
+    s.conn
+      .execute("UPDATE task_nodes SET status='pending' WHERE id=?1", params![node_id])
+      .map_err(|e| e.to_string())?;
+    s.append_event(&goal_id, "node.retry_requested", &node_id)?;
+    Ok(())
+  })
+}
+
 #[tauri::command]
 pub fn agentos_templates() -> Vec<String> {
   builtin_templates().into_iter().map(|(k, _)| k).collect()

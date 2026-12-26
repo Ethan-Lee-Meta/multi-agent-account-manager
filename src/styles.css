@@ -17996,3 +17996,8 @@ html[data-theme="dark"] .update-grace-banner {
 .fc-takes{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px}
 .fc-take{border:1px solid #e5e7eb;background:#fff;border-radius:999px;padding:3px 10px;cursor:pointer;font:inherit;font-size:12px}
 .fc-take.active{border-color:#2563eb;color:#2563eb;font-weight:700}
+
+/* Build21 修复：审批页缩略图高度塌陷（cache 图水合前无 src，flex 子项被压扁） */
+.home-approval-thumbs{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0}
+.home-approval-thumb{width:140px;height:140px;min-height:140px;flex:0 0 auto;display:block;object-fit:cover;border-radius:8px;background:#f1f5f9}
+.home-approval-video{width:280px;max-width:100%;aspect-ratio:16/9;min-height:158px;display:block;border-radius:8px;background:#0f172a}
