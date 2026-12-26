@@ -634,6 +634,33 @@ pub fn agentos_approve_node(app: AppHandle, node_id: String, approved: bool) -> 
   })
 }
 
+/// v4 多 take 选定回写引擎：选定候选（图/视频）写入审批节点 output，
+/// 下游派发时经上游产出注入（如图生视频用选定关键帧）；同时记事件审计。
+/// 只写选定引用，不改变审批状态（仍需人工确认通过，安全默认值不变）。
+#[tauri::command]
+pub fn agentos_select_take(
+  app: AppHandle, node_id: String, media_url: String,
+) -> Result<(), String> {
+  if media_url.trim().is_empty() {
+    return Err("选定候选不能为空".into());
+  }
+  with_store(&app, |s| {
+    let goal_id: String = s
+      .conn
+      .query_row("SELECT goal_id FROM task_nodes WHERE id=?1",
+        params![node_id], |r| r.get(0))
+      .map_err(|_| "节点不存在".to_string())?;
+    s.conn
+      .execute(
+        "UPDATE task_nodes SET output=?1 WHERE id=?2",
+        params![format!("【选定候选】{}", media_url.trim()), node_id],
+      )
+      .map_err(|e| e.to_string())?;
+    s.append_event(&goal_id, "node.take_selected", media_url.trim())?;
+    Ok(())
+  })
+}
+
 #[tauri::command]
 pub fn agentos_templates() -> Vec<String> {
   builtin_templates().into_iter().map(|(k, _)| k).collect()

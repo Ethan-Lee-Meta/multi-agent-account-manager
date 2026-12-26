@@ -4681,6 +4681,7 @@ pub fn run() {
       agentos::agentos_advance,
       agentos::agentos_complete_node,
       agentos::agentos_approve_node,
+      agentos::agentos_select_take,
       agentos::agentos_templates,
       agentos::agentos_kb_add,
       agentos::agentos_kb_search,

@@ -617,9 +617,20 @@ pub async fn agentos_dispatch_plan(
         let commerce_constraint = if goal_template == "commerce_video" {
           format!("\n\n{}", super::patterns::COMMERCE_NO_FABRICATION)
         } else { String::new() };
+        // v4 商品资产实体锁：商品信息（目标 input）自动挂每个下游节点，
+        // 保选品→剧本→出图→视频全程商品/卖点/合规一致，不靠对话记忆。
+        let asset_lock = if goal_template == "commerce_video" {
+          let input: String = with_store(&app, |s| {
+            Ok(s.conn.query_row("SELECT input FROM goals WHERE id=?1",
+              params![goal_id], |r| r.get::<_, String>(0)).unwrap_or_default())
+          }).unwrap_or_default();
+          if input.trim().is_empty() { String::new() } else {
+            format!("\n\n【商品资产锁·全程一致】\n{}\n以上商品信息为唯一事实源：外观/卖点/价格/合规红线每步保持一致，未知标待确认不得编造。", input.trim())
+          }
+        } else { String::new() };
         super::canvas::substitute_vars(
-          &format!("{}{}{}{}{}{}", anchors, node_prompt, upstream, kb,
-                   media_instruction, commerce_constraint), &vars)
+          &format!("{}{}{}{}{}{}{}", anchors, node_prompt, upstream, kb,
+                   media_instruction, commerce_constraint, asset_lock), &vars)
       },
     });
   }

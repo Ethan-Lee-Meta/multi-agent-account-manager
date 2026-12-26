@@ -7,7 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { dispatchGoal } from "./agentos";
 
-type Goal = { id: string; title: string; status: string; template?: string;
+type Goal = { id: string; title: string; input?: string; status: string; template?: string;
   budgetLimit: number; budgetSpent: number; createdAtMs: number };
 type Approval = { goalId: string; goalTitle: string; nodeId: string;
   title: string; template?: string; content?: string; mediaUrls?: string[] };
@@ -15,7 +15,8 @@ type Overview = { goals: Goal[]; runningGoals: number;
   pendingApprovals: Approval[];
   runningNodes: { goalId: string; nodeId: string; status: string }[] };
 type Account = { providerId: string; uuid: string; alias: string; authState: string };
-type Node = { id: string; title: string; kind: string; status: string; output?: string };
+type Node = { id: string; title: string; kind: string; status: string; output?: string;
+  cost?: number; providerId?: string; accountUuid?: string };
 
 // ---- 阶段合并映射（11 节点 → 5/4 步，只做呈现分组，不改任务图） ----
 type StageDef = { key: string; label: string; icon: string; match: string[] };
@@ -71,6 +72,8 @@ let notice = "";
 let busy = "";
 let advanced = false; // 高级模式：自由拖拽；默认锁定布局防乱
 let pickedImage = ""; // 出图卡内点选的候选（原地选图）
+let showGallery = true; // v4 模板画廊首页（可收起直达画布）
+let takeIdx: Record<string, number> = {}; // v4 多 take A/B 当前预览序号
 let offsets: Record<string, { x: number; y: number }> = {};
 // 模板表单（只填 3 个字段，其余待确认不编造）
 let tpl: "commerce_video" | "research" = "commerce_video";
@@ -158,16 +161,23 @@ function previewHtml(def: StageDef, stageNodes: Node[], approvals: Approval[],
   const imgs = media.filter((u) => !isVideo(u));
   const vids = media.filter(isVideo);
   if (def.key === "image" && imgs.length) {
-    // 出图卡内点选：候选图网格，点选高亮，确认在卡内完成
+    // v4 多 take A/B：候选并排点选，选定回写引擎（agentos_select_take）
     return `<div class="fc-pick-grid">${imgs.slice(0, 8).map((u, i) => `
       <button class="fc-pick ${pickedImage === u ? "picked" : ""}"
-        data-fc-pick="${esc(u)}" type="button" title="点选这张">
+        data-fc-pick="${esc(u)}" type="button" title="选定这张（回写引擎）">
         ${mediaTag(u, "fc-pick-img")}
-        <span class="fc-pick-tag">${"ABCDEFGH"[i] ?? i + 1}${pickedImage === u ? " · 已选" : ""}</span>
+        <span class="fc-pick-tag">Take ${"ABCDEFGH"[i] ?? i + 1}${pickedImage === u ? " · 已选定" : ""}</span>
       </button>`).join("")}</div>
-      <div class="fc-meta">${imgs.length} 张候选 · 点选 1 张后确认</div>`;
+      <div class="fc-meta">${imgs.length} 个 take 并排对比 · 点选即选定并回写，下游用选定图</div>`;
   }
-  if (vids.length) return `<div class="fc-media">${mediaTag(vids[0], "fc-media-el")}</div>`;
+  if (vids.length) {
+    const vi = Math.min(takeIdx[def.key] ?? 0, vids.length - 1);
+    return `<div class="fc-media">${mediaTag(vids[vi], "fc-media-el")}</div>
+      ${vids.length > 1 ? `<div class="fc-takes">${vids.map((u, i) => `
+        <button class="fc-take ${i === vi ? "active" : ""}" data-fc-take="${def.key}:${i}"
+          data-fc-take-url="${esc(u)}" type="button">Take ${"ABCDEFGH"[i] ?? i + 1}</button>`).join("")}
+        <span class="fc-meta">切换预览，点选定回写</span></div>` : ""}`;
+  }
   if (imgs.length) return `<div class="fc-media">${mediaTag(imgs[0], "fc-media-el")}</div>`;
   const text = stageNodes.map((n) => (n.output ?? "").trim()).filter(Boolean).pop()
     ?? approvals[0]?.content?.trim() ?? "";
@@ -183,9 +193,16 @@ function previewHtml(def: StageDef, stageNodes: Node[], approvals: Approval[],
     : "产物将显示在这里"}</div>`;
 }
 
+// v4 节点预估成本（账号调用次数估算，标注预估；实际以预算计数为准）
+function estCost(stageNodes: Node[]): number {
+  return stageNodes.filter((n) => n.kind !== "approval").length;
+}
 function stageCard(def: StageDef, idx: number, stageNodes: Node[],
   approvals: Approval[]): string {
   const state = stageState(stageNodes, approvals);
+  const spent = stageNodes.reduce((s, n) => s + (n.cost ?? 0), 0);
+  const accNode = stageNodes.find((n) => n.accountUuid) ?? stageNodes[0];
+  const accObj = accounts.find((a) => a.uuid === accNode?.accountUuid) ?? account();
   const off = offsets[def.key] ?? { x: 0, y: 0 };
   const approval = approvals[0];
   return `<article class="fc-card is-${state}" data-fc-card="${def.key}"
@@ -195,6 +212,12 @@ function stageCard(def: StageDef, idx: number, stageNodes: Node[],
       <strong>${String(idx + 1).padStart(2, "0")} ${def.label}</strong>
       <span class="fc-state is-${state}">${STATE_LABEL[state]}</span>
     </header>
+    <div class="fc-card-tags">
+      <span class="fc-cost" title="预估账号调用次数">预估 ≈${estCost(stageNodes)} 次${spent ? ` · 已用 ${spent}` : ""}</span>
+      ${accObj ? `<span class="fc-avatar sm ${accObj.authState === "authenticated" ? "online" : ""}"
+        title="${esc(accObj.providerId)} · ${esc(accObj.alias || "")}">${esc((accObj.alias || accObj.providerId || "?").slice(0, 1).toUpperCase())}</span>
+        <span class="fc-meta">${esc(accObj.providerId)}</span>` : ""}
+    </div>
     <div class="fc-preview">${previewHtml(def, stageNodes, approvals, state)}</div>
     <div class="fc-card-foot">
       ${approval ? `
@@ -207,6 +230,64 @@ function stageCard(def: StageDef, idx: number, stageNodes: Node[],
           : "模板铺开后自动执行"}</span>`}
     </div>
   </article>`;
+}
+
+
+// ---- v4 模板画廊首页 + 商品资产卡 + Skill 一键导入 ----
+const GALLERY = [
+  { key: "commerce_video" as const, name: "带货视频", cover: "🛍", grad: "linear-gradient(135deg,#ffe9d6,#ffd3e0)",
+    steps: 5, est: 8, tags: ["选品", "出图", "图生视频"], desc: "商品→选品→剧本→关键帧→视频→发布" },
+  { key: "research" as const, name: "研究报告", cover: "▤", grad: "linear-gradient(135deg,#dbeafe,#e0e7ff)",
+    steps: 4, est: 8, tags: ["并行调研", "交叉评审", "带引用"], desc: "拆子题→多账号调研→评审→报告" },
+];
+const PRESET_SKILLS = [
+  { name: "导演Skill", desc: "拆参考片→锚点锁帧→图生视频减法",
+    md: "---\nname: 导演Skill\ndescription: 参考片拆解→锚点锁帧→图生视频减法\n---\n拆参考片五维参数表；锚点前缀逐字复用锁一致性；图生视频只写1机位运动+1微动+声音层，删虚词；吐稿前自检。" },
+  { name: "带货剧情Skill", desc: "卖点痛点→冲突反转→钩子→转化收口",
+    md: "---\nname: 带货剧情Skill\ndescription: 卖点痛点→冲突反转→钩子→产品出场→转化收口\n---\n先定卖点与痛点；前3秒冲突钩子；产品在痛点峰值出场演示；证据收信任；价格锚点+行动号召。禁止编造参数，未知标待确认。" },
+];
+function galleryHtml(): string {
+  if (!showGallery) return `<div class="fc-gallery-bar">
+    <button class="fc-btn" id="fc-gallery-open" type="button">▦ 模板画廊</button></div>`;
+  const goals = overview?.goals ?? [];
+  return `<section class="fc-gallery">
+    <div class="fc-gallery-head"><strong>模板画廊</strong>
+      <span class="fc-meta">选模板一键铺开到画布 · 预估为账号调用次数</span>
+      <button class="fc-btn" id="fc-gallery-close" type="button">收起</button></div>
+    <div class="fc-gallery-grid">
+      ${GALLERY.map((g) => `<button class="fc-tpl-card ${tpl === g.key ? "active" : ""}"
+        data-fc-tpl="${g.key}" type="button">
+        <span class="fc-tpl-cover" style="background:${g.grad}">${g.cover}</span>
+        <strong>${g.name}</strong><span class="fc-meta">${g.desc}</span>
+        <span class="fc-tpl-meta">${g.steps} 步 · 预估 ≈${g.est} 次</span>
+        <span class="fc-tags">${g.tags.map((x) => `<i>${x}</i>`).join("")}</span>
+      </button>`).join("")}
+      ${PRESET_SKILLS.map((s, i) => `<div class="fc-tpl-card skill">
+        <span class="fc-tpl-cover" style="background:linear-gradient(135deg,#dcfce7,#fef9c3)">✦</span>
+        <strong>${s.name}</strong><span class="fc-meta">${s.desc}</span>
+        <button class="fc-btn" data-fc-skill="${i}" type="button">一键导入 Skill</button>
+      </div>`).join("")}
+    </div>
+    ${goals.length ? `<div class="fc-gallery-head"><strong>进行中项目</strong></div>
+    <div class="fc-project-grid">${goals.slice(0, 6).map((x) => {
+      const pct = x.budgetLimit ? Math.min(100, Math.round((x.budgetSpent / x.budgetLimit) * 100)) : 0;
+      return `<button class="fc-project-card ${goal()?.id === x.id ? "active" : ""}"
+        data-fc-goal="${esc(x.id)}" type="button">
+        <strong>${esc(x.title)}</strong>
+        <span class="fc-meta">${x.template === "commerce_video" ? "带货视频" : "研究报告"} · ${esc(x.status)} · 预算 ${x.budgetSpent}/${x.budgetLimit}</span>
+        <span class="fc-progress-bar"><i style="width:${pct}%"></i></span>
+      </button>`;
+    }).join("")}</div>` : ""}
+  </section>`;
+}
+function assetCardHtml(): string {
+  const g = goal();
+  if (!g || g.template !== "commerce_video" || !g.input?.trim()) return "";
+  return `<aside class="fc-asset" title="商品资产锁：自动注入每个下游节点提示词">
+    <strong>🔒 商品资产锁</strong>
+    <pre>${esc(g.input.trim())}</pre>
+    <span class="fc-meta">已自动挂到选品/剧本/出图/视频每一步，保一致性</span>
+  </aside>`;
 }
 
 function templateFormHtml(): string {
@@ -284,7 +365,9 @@ function html(): string {
     </div>
     ${error ? `<div class="fc-error">${esc(error)}</div>` : ""}
     ${notice ? `<div class="fc-notice">${esc(notice)}</div>` : ""}
+    ${galleryHtml()}
     ${templateFormHtml()}
+    ${assetCardHtml()}
     ${(overview?.goals.length ?? 0) > 1 ? `<div class="fc-goals">
       ${overview!.goals.slice(0, 8).map((x) => `
         <button class="fc-goal-chip ${g?.id === x.id ? "active" : ""}"
@@ -412,8 +495,33 @@ document.addEventListener("click", (ev) => {
   }
   const goalBtn = t.closest<HTMLElement>("[data-fc-goal]");
   if (goalBtn) { goalId = goalBtn.dataset.fcGoal!; pickedImage = ""; void refresh(); return; }
+  if (t.closest("#fc-gallery-open")) { showGallery = true; paint(); return; }
+  if (t.closest("#fc-gallery-close")) { showGallery = false; paint(); return; }
+  const skillBtn = t.closest<HTMLElement>("[data-fc-skill]");
+  if (skillBtn) {
+    const s = PRESET_SKILLS[Number(skillBtn.dataset.fcSkill)];
+    void invoke("agentos_skill_import", { markdown: s.md })
+      .then(() => { notice = `Skill「${s.name}」已导入技能库，可在技能模式匹配使用。`; paint(); })
+      .catch((e) => { error = String(e); paint(); });
+    return;
+  }
+  const takeBtn = t.closest<HTMLElement>("[data-fc-take]");
+  if (takeBtn) {
+    const [k, i] = takeBtn.dataset.fcTake!.split(":");
+    takeIdx[k] = Number(i); paint(); return;
+  }
   const pick = t.closest<HTMLElement>("[data-fc-pick]");
-  if (pick) { pickedImage = pick.dataset.fcPick!; paint(); return; }
+  if (pick) {
+    pickedImage = pick.dataset.fcPick!;
+    // 选定回写引擎：写入选图确认节点 output，下游图生视频经上游注入
+    const appr = (overview?.pendingApprovals ?? []).find((a) => a.goalId === goal()?.id);
+    if (appr) {
+      void invoke("agentos_select_take", { nodeId: appr.nodeId, mediaUrl: pickedImage })
+        .then(() => { notice = "已选定并回写引擎，确认后图生视频用这张。"; paint(); })
+        .catch((e) => { error = String(e); paint(); });
+    }
+    paint(); return;
+  }
   const approve = t.closest<HTMLElement>("[data-fc-approve]");
   if (approve) { void decide(approve.dataset.fcApprove!, true); return; }
   const reject = t.closest<HTMLElement>("[data-fc-reject]");

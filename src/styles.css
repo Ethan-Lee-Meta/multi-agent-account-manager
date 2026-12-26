@@ -17975,3 +17975,24 @@ html[data-theme="dark"] .update-grace-banner {
 .fc-viewtoggle{display:flex;gap:4px;background:#ececf1;border-radius:999px;padding:3px;width:fit-content;margin:0 auto}
 .fc-viewtoggle button{border:none;background:transparent;border-radius:999px;padding:6px 20px;cursor:pointer;font-size:13px;color:#55565e}
 .fc-viewtoggle button.active{background:#fff;color:#1c1d24;font-weight:600;box-shadow:0 1px 6px rgba(20,20,40,.1)}
+/* v4 模板画廊/资产锁/成本标签/多take */
+.fc-gallery{background:rgba(255,255,255,.9);border:1px solid #ececf1;border-radius:18px;padding:14px 16px;margin:12px 0}
+.fc-gallery-head{display:flex;align-items:center;gap:10px;margin:4px 0 10px}.fc-gallery-head .fc-btn{margin-left:auto}
+.fc-gallery-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.fc-tpl-card{display:grid;gap:6px;text-align:left;background:#fff;border:1px solid #ececf1;border-radius:16px;padding:12px;cursor:pointer;font:inherit;color:inherit}
+.fc-tpl-card.active{border-color:#f5b301;box-shadow:0 4px 18px rgba(245,179,1,.18)}
+.fc-tpl-cover{display:grid;place-items:center;height:84px;border-radius:12px;font-size:36px}
+.fc-tpl-meta{font-size:12px;color:#b45309;font-weight:600}
+.fc-tags{display:flex;gap:6px;flex-wrap:wrap}.fc-tags i{font-style:normal;font-size:11px;background:#f3f4f6;border-radius:999px;padding:2px 8px;color:#6b7280}
+.fc-project-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.fc-project-card{display:grid;gap:6px;text-align:left;background:#fff;border:1px solid #ececf1;border-radius:16px;padding:12px;cursor:pointer;font:inherit;color:inherit}
+.fc-project-card.active{border-color:#2563eb}
+.fc-gallery-bar{margin:10px 0}
+.fc-asset{background:#fffbeb;border:1px solid #fde68a;border-radius:16px;padding:12px 16px;margin:12px 0}
+.fc-asset pre{white-space:pre-wrap;font:inherit;font-size:13px;margin:8px 0}
+.fc-card-tags{display:flex;align-items:center;gap:6px;padding:0 14px}
+.fc-cost{font-size:11px;background:#fff7ed;color:#b45309;border-radius:999px;padding:2px 8px;font-weight:600}
+.fc-avatar.sm{width:20px;height:20px;font-size:11px}
+.fc-takes{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.fc-take{border:1px solid #e5e7eb;background:#fff;border-radius:999px;padding:3px 10px;cursor:pointer;font:inherit;font-size:12px}
+.fc-take.active{border-color:#2563eb;color:#2563eb;font-weight:700}
