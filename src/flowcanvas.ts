@@ -1,0 +1,434 @@
+// AgentOS 浅色极简画布首页（方案 C，Mary 2026-12-26 选定）。
+// 呈现层改造：模板一键铺开（带货 5 步/研究报告 4 步横向连线）、节点大卡
+// 产物预览占 60%、出图卡内点选、视频卡内播放、审批原地确认、顶部流程带
+// +待确认徽章、账号头像条、默认锁定布局（高级模式才自由拖拽）。
+// 引擎不动：目标/节点/审批/派发全部复用既有 invoke 与 dispatchGoal，
+// 安全默认值（自动审批/自动切号默认关）不在此层触碰。
+import { invoke } from "@tauri-apps/api/core";
+import { dispatchGoal } from "./agentos";
+
+type Goal = { id: string; title: string; status: string; template?: string;
+  budgetLimit: number; budgetSpent: number; createdAtMs: number };
+type Approval = { goalId: string; goalTitle: string; nodeId: string;
+  title: string; template?: string; content?: string; mediaUrls?: string[] };
+type Overview = { goals: Goal[]; runningGoals: number;
+  pendingApprovals: Approval[];
+  runningNodes: { goalId: string; nodeId: string; status: string }[] };
+type Account = { providerId: string; uuid: string; alias: string; authState: string };
+type Node = { id: string; title: string; kind: string; status: string; output?: string };
+
+// ---- 阶段合并映射（11 节点 → 5/4 步，只做呈现分组，不改任务图） ----
+type StageDef = { key: string; label: string; icon: string; match: string[] };
+const COMMERCE_STAGES: StageDef[] = [
+  { key: "pick", label: "选品", icon: "🛍", match: ["选品", "选题"] },
+  { key: "script", label: "剧本", icon: "✎", match: ["剧本", "分镜"] },
+  { key: "image", label: "出图", icon: "▦", match: ["出图", "关键帧", "选图"] },
+  { key: "video", label: "出视频", icon: "▶", match: ["图生视频", "成片"] },
+  { key: "publish", label: "发布", icon: "↗", match: ["发布"] },
+];
+const RESEARCH_STAGES: StageDef[] = [
+  { key: "split", label: "拆子题", icon: "☰", match: ["拆", "子题", "确认"] },
+  { key: "research", label: "并行调研", icon: "◎", match: ["调研", "研究", "检索"] },
+  { key: "review", label: "交叉评审", icon: "✓", match: ["评审", "审查"] },
+  { key: "report", label: "报告", icon: "▤", match: ["报告", "验收", "汇总"] },
+];
+function stagesFor(template?: string): StageDef[] {
+  return template === "commerce_video" ? COMMERCE_STAGES : RESEARCH_STAGES;
+}
+
+type StageState = "done" | "running" | "waiting" | "failed" | "todo";
+const STATE_LABEL: Record<StageState, string> = {
+  done: "已完成", running: "生成中", waiting: "待确认", failed: "失败", todo: "未开始",
+};
+function nodeState(n: Node, approvals: Approval[]): StageState {
+  if (approvals.some((a) => a.nodeId === n.id)) return "waiting";
+  const s = n.status;
+  if (["done", "completed", "approved", "skipped", "compensated"].includes(s)) return "done";
+  if (["running", "active"].includes(s)) return "running";
+  if (s.includes("approval") || s === "awaiting_attention") return "waiting";
+  if (["failed", "rejected"].includes(s)) return "failed";
+  return "todo";
+}
+function stageState(nodes: Node[], approvals: Approval[]): StageState {
+  if (!nodes.length) return "todo";
+  const states = nodes.map((n) => nodeState(n, approvals));
+  if (states.includes("failed")) return "failed";
+  if (states.includes("waiting")) return "waiting";
+  if (states.includes("running")) return "running";
+  if (states.every((s) => s === "done")) return "done";
+  if (states.includes("done")) return "running";
+  return "todo";
+}
+
+// ---- 状态 ----
+let overview: Overview | null = null;
+let accounts: Account[] = [];
+let goalId = "";
+let nodes: Node[] = [];
+let accountKey = "";
+let error = "";
+let notice = "";
+let busy = "";
+let advanced = false; // 高级模式：自由拖拽；默认锁定布局防乱
+let pickedImage = ""; // 出图卡内点选的候选（原地选图）
+let offsets: Record<string, { x: number; y: number }> = {};
+// 模板表单（只填 3 个字段，其余待确认不编造）
+let tpl: "commerce_video" | "research" = "commerce_video";
+let fName = ""; let fPrice = ""; let fPoint = ""; let fTopic = "";
+
+function esc(s: string): string {
+  return String(s ?? "").replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
+}
+function goal(): Goal | null {
+  return overview?.goals.find((g) => g.id === goalId)
+    ?? overview?.goals.find((g) => !["done", "completed", "failed"].includes(g.status))
+    ?? overview?.goals[0] ?? null;
+}
+function account(): Account | null {
+  return accounts.find((a) => `${a.providerId}|${a.uuid}` === accountKey)
+    ?? accounts.find((a) => a.authState === "authenticated") ?? accounts[0] ?? null;
+}
+
+function paint(): void {
+  const el = document.getElementById("flow-canvas");
+  if (!el) return;
+  const ae = document.activeElement as HTMLInputElement | null;
+  const focusId = ae && el.contains(ae) && ae.id ? ae.id : "";
+  el.innerHTML = html();
+  if (focusId) document.getElementById(focusId)?.focus();
+}
+
+async function refresh(): Promise<void> {
+  const [ov, snap] = await Promise.allSettled([
+    invoke<Overview>("agentos_home_overview"),
+    invoke<{ accounts?: Account[] }>("get_manager_state"),
+  ]);
+  if (ov.status === "fulfilled") overview = ov.value;
+  else error = `总览加载失败：${String(ov.reason)}`;
+  if (snap.status === "fulfilled") accounts = snap.value.accounts ?? [];
+  const g = goal();
+  if (g) {
+    goalId = g.id;
+    nodes = await invoke<Node[]>("agentos_list_nodes", { goalId: g.id })
+      .catch(() => nodes);
+  } else nodes = [];
+  paint();
+}
+setInterval(() => {
+  if (!document.getElementById("flow-canvas")) return;
+  if (busy || (overview?.runningNodes.length ?? 0) > 0
+    || (overview?.pendingApprovals.length ?? 0) > 0) void refresh();
+}, 3000);
+
+export function renderFlowCanvas(): string {
+  void refresh();
+  return `<div id="flow-canvas">${html()}</div>`;
+}
+
+// ---- 媒体预览（产物占卡面 60%） ----
+function mediaOf(stageNodes: Node[], approvals: Approval[]): string[] {
+  const urls: string[] = [];
+  const push = (u: string) => { if (u && !urls.includes(u)) urls.push(u); };
+  for (const a of approvals) for (const u of a.mediaUrls ?? []) push(u);
+  for (const n of stageNodes) {
+    for (const m of (n.output ?? "").matchAll(
+      /(cache:[^\s"'<>]+|https?:\/\/[^\s"'<>]+\.(?:png|jpe?g|webp|gif|mp4|mov|webm)(?:\?[^\s"'<>]*)?)/gi)) {
+      push(m[1]);
+    }
+  }
+  return urls;
+}
+const isVideo = (u: string) => /\.(mp4|mov|webm)(\?|$)/i.test(u);
+function mediaTag(u: string, cls: string): string {
+  if (u.startsWith("cache:")) {
+    const f = esc(u.slice(6));
+    return isVideo(u)
+      ? `<video class="${cls}" data-cache-file="${f}" controls preload="metadata"></video>`
+      : `<img class="${cls}" data-cache-file="${f}" alt="候选图" />`;
+  }
+  return isVideo(u)
+    ? `<video class="${cls}" src="${esc(u)}" controls preload="metadata"></video>`
+    : `<img class="${cls}" src="${esc(u)}" alt="候选图" loading="lazy" />`;
+}
+
+function previewHtml(def: StageDef, stageNodes: Node[], approvals: Approval[],
+  state: StageState): string {
+  const media = mediaOf(stageNodes, approvals);
+  const imgs = media.filter((u) => !isVideo(u));
+  const vids = media.filter(isVideo);
+  if (def.key === "image" && imgs.length) {
+    // 出图卡内点选：候选图网格，点选高亮，确认在卡内完成
+    return `<div class="fc-pick-grid">${imgs.slice(0, 8).map((u, i) => `
+      <button class="fc-pick ${pickedImage === u ? "picked" : ""}"
+        data-fc-pick="${esc(u)}" type="button" title="点选这张">
+        ${mediaTag(u, "fc-pick-img")}
+        <span class="fc-pick-tag">${"ABCDEFGH"[i] ?? i + 1}${pickedImage === u ? " · 已选" : ""}</span>
+      </button>`).join("")}</div>
+      <div class="fc-meta">${imgs.length} 张候选 · 点选 1 张后确认</div>`;
+  }
+  if (vids.length) return `<div class="fc-media">${mediaTag(vids[0], "fc-media-el")}</div>`;
+  if (imgs.length) return `<div class="fc-media">${mediaTag(imgs[0], "fc-media-el")}</div>`;
+  const text = stageNodes.map((n) => (n.output ?? "").trim()).filter(Boolean).pop()
+    ?? approvals[0]?.content?.trim() ?? "";
+  if (text) {
+    // 文本流程：文档预览首段，引用链接可点开原文
+    const body = esc(text.slice(0, 600)).replace(
+      /(https?:\/\/[^\s<>"']+)/g, `<a href="$1" target="_blank" rel="noreferrer">$1</a>`);
+    return `<div class="fc-doc">${body}${text.length > 600 ? "…" : ""}</div>`;
+  }
+  return `<div class="fc-empty">${state === "running" ? "生成中…"
+    : state === "waiting" ? "等待确认内容生成"
+    : def.key === "image" ? "暂无候选图，派发后在这里点选"
+    : "产物将显示在这里"}</div>`;
+}
+
+function stageCard(def: StageDef, idx: number, stageNodes: Node[],
+  approvals: Approval[]): string {
+  const state = stageState(stageNodes, approvals);
+  const off = offsets[def.key] ?? { x: 0, y: 0 };
+  const approval = approvals[0];
+  return `<article class="fc-card is-${state}" data-fc-card="${def.key}"
+    style="transform:translate(${off.x}px,${off.y}px)">
+    <header class="fc-card-head">
+      <span class="fc-card-icon">${def.icon}</span>
+      <strong>${String(idx + 1).padStart(2, "0")} ${def.label}</strong>
+      <span class="fc-state is-${state}">${STATE_LABEL[state]}</span>
+    </header>
+    <div class="fc-preview">${previewHtml(def, stageNodes, approvals, state)}</div>
+    <div class="fc-card-foot">
+      ${approval ? `
+        <button class="fc-btn" data-fc-reject="${esc(approval.nodeId)}" type="button">否决</button>
+        <button class="fc-btn primary" data-fc-approve="${esc(approval.nodeId)}" type="button">
+          ${def.key === "image" ? "确认此图" : "确认通过"} ✓</button>`
+      : state === "failed" ? `<span class="fc-meta">失败，可重新派发</span>`
+      : `<span class="fc-meta">${stageNodes.length
+          ? stageNodes.map((n) => esc(n.title)).join(" · ")
+          : "模板铺开后自动执行"}</span>`}
+    </div>
+  </article>`;
+}
+
+function templateFormHtml(): string {
+  const acc = account();
+  return `<section class="fc-template">
+    <div class="fc-template-tabs">
+      <button class="fc-tab ${tpl === "commerce_video" ? "active" : ""}"
+        data-fc-tpl="commerce_video" type="button">带货视频 · 5 步</button>
+      <button class="fc-tab ${tpl === "research" ? "active" : ""}"
+        data-fc-tpl="research" type="button">研究报告 · 4 步</button>
+    </div>
+    ${tpl === "commerce_video" ? `
+    <div class="fc-form">
+      <input class="fc-input" id="fc-name" placeholder="商品名称（必填）" value="${esc(fName)}" />
+      <input class="fc-input" id="fc-price" placeholder="价格（未知留空，标待确认）" value="${esc(fPrice)}" />
+      <input class="fc-input" id="fc-point" placeholder="主卖点（未知留空）" value="${esc(fPoint)}" />
+    </div>` : `
+    <div class="fc-form">
+      <input class="fc-input wide" id="fc-topic" placeholder="研究主题，如：2026 年多 Agent 协作框架对比" value="${esc(fTopic)}" />
+    </div>`}
+    <div class="fc-form-row">
+      <select class="fc-input" id="fc-account">
+        ${accounts.length ? accounts.map((a) => {
+          const k = `${a.providerId}|${a.uuid}`;
+          return `<option value="${esc(k)}" ${acc && k === `${acc.providerId}|${acc.uuid}` ? "selected" : ""}>
+            ${esc(a.providerId)} · ${esc(a.alias || "账号")} · ${a.authState === "authenticated" ? "在线" : "未登录"}</option>`;
+        }).join("") : `<option value="">（无账号，先到账号页登录）</option>`}
+      </select>
+      <button class="fc-btn primary" id="fc-create" type="button" ${busy ? "disabled" : ""}>
+        ${busy === "create" ? "铺开中…" : "一键铺开流程"}</button>
+      <span class="fc-meta">铺开后先出待确认计划，批准才派发；未知参数标待确认，不编造</span>
+    </div>
+  </section>`;
+}
+
+function html(): string {
+  const g = goal();
+  const approvals = overview?.pendingApprovals ?? [];
+  const defs = stagesFor(g?.template ?? tpl);
+  const grouped = defs.map((def) => {
+    const sn = nodes.filter((n) => def.match.some((m) => n.title.includes(m)));
+    const sa = approvals.filter((a) => a.goalId === g?.id
+      && sn.some((n) => n.id === a.nodeId));
+    return { def, sn, sa, state: stageState(sn, sa) };
+  });
+  const doneCount = grouped.filter((x) => x.state === "done").length;
+  const pct = Math.round((doneCount / defs.length) * 100);
+  const online = accounts.filter((a) => a.authState === "authenticated");
+  return `<div class="fc-wrap">
+    <div class="fc-topbar">
+      <div class="fc-title">
+        <strong>${g ? esc(g.title) : "我的工作台"}</strong>
+        <span class="fc-meta">${defs.length} 个节点 · ${online.length} 个账号在线</span>
+      </div>
+      <div class="fc-flowstrip" role="list" aria-label="流程进度">
+        ${grouped.map((x, i) => `
+          ${i ? `<span class="fc-strip-line ${x.state === "done" || grouped[i - 1].state === "done" ? "lit" : ""}"></span>` : ""}
+          <button class="fc-strip-step is-${x.state}" data-fc-jump="${x.def.key}" type="button">
+            <span class="fc-strip-dot">${x.state === "done" ? "✓" : x.state === "waiting" ? "!" : i + 1}</span>
+            <span>${x.def.label}</span><small>${STATE_LABEL[x.state]}</small>
+          </button>`).join("")}
+      </div>
+      <div class="fc-top-actions">
+        ${approvals.length
+          ? `<button class="fc-badge-btn" id="fc-pending" type="button">待确认 ${approvals.length}</button>`
+          : `<span class="fc-meta">无待确认</span>`}
+        <div class="fc-progress"><span>整体进度 ${pct}%</span>
+          <span class="fc-progress-bar"><i style="width:${pct}%"></i></span></div>
+        <button class="fc-btn" id="fc-advanced" type="button"
+          title="高级模式可自由拖拽节点；默认锁定布局防乱">
+          ${advanced ? "锁定布局" : "高级模式"}</button>
+        ${g ? `<button class="fc-btn primary" id="fc-dispatch" type="button" ${busy ? "disabled" : ""}>
+          ${busy === "dispatch" ? "派发中…" : "派发执行"}</button>` : ""}
+      </div>
+    </div>
+    ${error ? `<div class="fc-error">${esc(error)}</div>` : ""}
+    ${notice ? `<div class="fc-notice">${esc(notice)}</div>` : ""}
+    ${templateFormHtml()}
+    ${(overview?.goals.length ?? 0) > 1 ? `<div class="fc-goals">
+      ${overview!.goals.slice(0, 8).map((x) => `
+        <button class="fc-goal-chip ${g?.id === x.id ? "active" : ""}"
+          data-fc-goal="${esc(x.id)}" type="button">${esc(x.title)}</button>`).join("")}
+    </div>` : ""}
+    <div class="fc-board ${advanced ? "is-advanced" : "is-locked"}">
+      ${grouped.map((x, i) => `
+        ${i ? `<div class="fc-connector" aria-hidden="true"><span>+</span></div>` : ""}
+        ${stageCard(x.def, i, x.sn, x.sa)}`).join("")}
+    </div>
+    <div class="fc-accountbar" title="账号（在线绿点）">
+      ${accounts.length ? accounts.map((a) => `
+        <span class="fc-avatar ${a.authState === "authenticated" ? "online" : ""}"
+          title="${esc(a.providerId)} · ${esc(a.alias || "")} · ${a.authState === "authenticated" ? "在线" : "未登录"}">
+          ${esc((a.alias || a.providerId || "?").slice(0, 1).toUpperCase())}</span>`).join("")
+        : `<span class="fc-meta">暂无账号</span>`}
+      <span class="fc-meta">画布自动保存 · ${advanced ? "高级模式：可拖拽节点" : "布局已锁定"}</span>
+    </div>
+  </div>`;
+}
+
+// ---- 动作 ----
+async function createFromTemplate(): Promise<void> {
+  error = ""; notice = "";
+  busy = "create"; paint();
+  try {
+    if (tpl === "commerce_video") {
+      if (!fName.trim()) throw new Error("先填商品名称（价格/卖点未知可留空，标待确认）");
+      const detail = [
+        `商品名称：${fName.trim()}`,
+        `价格：${fPrice.trim() || "待确认"}`,
+        `主卖点：${fPoint.trim() || "待确认"}`,
+        "规格/目标人群/合规红线：待确认（未填参数下游不得编造）",
+      ].join("\n");
+      const created = await invoke<Goal>("agentos_pattern_create_goal", {
+        key: "commerce_video", title: `带货视频-${fName.trim()}`,
+        input: detail, budgetLimit: 10,
+      });
+      goalId = created.id;
+      notice = "带货流程已铺开（5 步），确认计划后点「派发执行」。";
+    } else {
+      if (!fTopic.trim()) throw new Error("先填研究主题");
+      const created = await invoke<Goal>("agentos_pattern_create_goal", {
+        key: "research", title: fTopic.trim(), input: fTopic.trim(), budgetLimit: 10,
+      });
+      goalId = created.id;
+      notice = "研究报告流程已铺开（4 步），确认计划后点「派发执行」。";
+    }
+    pickedImage = ""; offsets = {};
+    await refresh();
+  } catch (e) {
+    error = String(e);
+  } finally {
+    busy = ""; paint();
+  }
+}
+
+async function dispatch(): Promise<void> {
+  const g = goal(); const acc = account();
+  error = ""; notice = "";
+  if (!g) { error = "先一键铺开一个流程"; paint(); return; }
+  if (!acc) { error = "无可用账号，先到账号页登录"; paint(); return; }
+  busy = "dispatch"; paint();
+  try {
+    await dispatchGoal(g.id, acc.providerId, acc.uuid);
+    notice = "派发流程已结束，看卡片状态与产物。";
+    await refresh();
+  } catch (e) {
+    error = String(e);
+  } finally {
+    busy = ""; paint();
+  }
+}
+
+async function decide(nodeId: string, approved: boolean): Promise<void> {
+  error = ""; notice = "";
+  try {
+    await invoke("agentos_approve_node", { nodeId, approved });
+    notice = approved
+      ? (pickedImage ? "已确认此图，继续派发执行下一步。" : "已确认通过，继续派发执行下一步。")
+      : "已否决。";
+    await refresh();
+  } catch (e) {
+    error = String(e); paint();
+  }
+}
+
+// 高级模式拖拽（默认锁定，pointer 事件只在 advanced 时生效）
+let drag: { key: string; sx: number; sy: number; ox: number; oy: number } | null = null;
+document.addEventListener("pointerdown", (ev) => {
+  if (!advanced) return;
+  const card = (ev.target as HTMLElement).closest<HTMLElement>("[data-fc-card]");
+  if (!card || (ev.target as HTMLElement).closest("button,video,a,input,select")) return;
+  const key = card.dataset.fcCard!;
+  const off = offsets[key] ?? { x: 0, y: 0 };
+  drag = { key, sx: ev.clientX, sy: ev.clientY, ox: off.x, oy: off.y };
+});
+document.addEventListener("pointermove", (ev) => {
+  if (!drag) return;
+  offsets[drag.key] = { x: drag.ox + ev.clientX - drag.sx, y: drag.oy + ev.clientY - drag.sy };
+  const card = document.querySelector<HTMLElement>(`[data-fc-card="${drag.key}"]`);
+  if (card) card.style.transform =
+    `translate(${offsets[drag.key].x}px,${offsets[drag.key].y}px)`;
+});
+document.addEventListener("pointerup", () => { drag = null; });
+
+document.addEventListener("click", (ev) => {
+  const t = ev.target as HTMLElement;
+  if (!t.closest("#flow-canvas")) return;
+  const tplBtn = t.closest<HTMLElement>("[data-fc-tpl]");
+  if (tplBtn) { tpl = tplBtn.dataset.fcTpl as typeof tpl; paint(); return; }
+  if (t.closest("#fc-create")) { void createFromTemplate(); return; }
+  if (t.closest("#fc-dispatch")) { void dispatch(); return; }
+  if (t.closest("#fc-advanced")) { advanced = !advanced; paint(); return; }
+  if (t.closest("#fc-pending")) {
+    document.querySelector(".fc-card.is-waiting")
+      ?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    return;
+  }
+  const jump = t.closest<HTMLElement>("[data-fc-jump]");
+  if (jump) {
+    document.querySelector(`[data-fc-card="${jump.dataset.fcJump}"]`)
+      ?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    return;
+  }
+  const goalBtn = t.closest<HTMLElement>("[data-fc-goal]");
+  if (goalBtn) { goalId = goalBtn.dataset.fcGoal!; pickedImage = ""; void refresh(); return; }
+  const pick = t.closest<HTMLElement>("[data-fc-pick]");
+  if (pick) { pickedImage = pick.dataset.fcPick!; paint(); return; }
+  const approve = t.closest<HTMLElement>("[data-fc-approve]");
+  if (approve) { void decide(approve.dataset.fcApprove!, true); return; }
+  const reject = t.closest<HTMLElement>("[data-fc-reject]");
+  if (reject) { void decide(reject.dataset.fcReject!, false); }
+});
+
+document.addEventListener("input", (ev) => {
+  const t = ev.target as HTMLInputElement;
+  if (!t.closest?.("#flow-canvas")) return;
+  if (t.id === "fc-name") fName = t.value;
+  else if (t.id === "fc-price") fPrice = t.value;
+  else if (t.id === "fc-point") fPoint = t.value;
+  else if (t.id === "fc-topic") fTopic = t.value;
+});
+document.addEventListener("change", (ev) => {
+  const t = ev.target as HTMLSelectElement;
+  if (t.id === "fc-account") accountKey = t.value;
+});

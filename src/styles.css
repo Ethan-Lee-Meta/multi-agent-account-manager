@@ -17887,3 +17887,91 @@ html[data-theme="dark"] .update-grace-banner {
   .home-nav{flex-direction:row;overflow-x:auto;overflow-y:hidden;border-right:none;border-bottom:1px solid var(--border);padding:10px}
   .home-nav-item{white-space:nowrap}
 }
+
+/* ===== 浅色极简画布首页（方案 C）+ 左侧细导航 ===== */
+.agentos-nav-col{flex:0 0 76px;width:76px;background:#fbfbfc;border-right:1px solid #ececf1}
+.agentos-nav-col .home-nav{padding:14px 8px;gap:2px;align-items:stretch}
+.agentos-nav-col .home-nav-item{flex-direction:column;justify-content:center;gap:3px;padding:9px 2px;font-size:11.5px;color:#55565e;border-radius:14px;text-align:center}
+.agentos-nav-col .home-nav-item .nav-ico{font-size:18px;line-height:1}
+.agentos-nav-col .home-nav-item:hover{background:#f0f0f5}
+.agentos-nav-col .home-nav-item.active{background:#eef2ff;color:#1c1d24;font-weight:600;border-color:transparent}
+.agentos-nav-col .home-badge{position:absolute;margin:-26px 0 0 34px}
+.agentos-nav-col .home-nav-item{position:relative}
+.fc-wrap{min-height:100%;background:#f7f7f9;background-image:radial-gradient(#e3e3ea 1px,transparent 1px);background-size:22px 22px;color:#1c1d24;padding:14px 18px 18px;box-sizing:border-box;font-size:14px}
+.fc-topbar{display:flex;align-items:center;gap:20px;flex-wrap:wrap;background:rgba(255,255,255,.85);border:1px solid #ececf1;border-radius:18px;padding:10px 16px;box-shadow:0 2px 14px rgba(20,20,40,.04)}
+.fc-title{display:grid;gap:2px}.fc-title strong{font-size:17px}
+.fc-meta{color:#8a8b95;font-size:12px}
+.fc-flowstrip{display:flex;align-items:center;gap:6px;flex:1;justify-content:center;min-width:320px}
+.fc-strip-step{display:grid;justify-items:center;gap:1px;background:none;border:none;cursor:pointer;color:#55565e;font-size:13px;padding:2px 4px}
+.fc-strip-step small{font-size:11px;color:#a3a4ae}
+.fc-strip-dot{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:#ececf1;color:#8a8b95;font-size:12.5px;font-weight:600}
+.fc-strip-step.is-done .fc-strip-dot{background:#22c55e;color:#fff}
+.fc-strip-step.is-done small{color:#16a34a}
+.fc-strip-step.is-waiting .fc-strip-dot{background:#f59e0b;color:#fff}
+.fc-strip-step.is-waiting small{color:#d97706}
+.fc-strip-step.is-running .fc-strip-dot{background:#3b82f6;color:#fff;animation:fc-pulse 1.6s infinite}
+.fc-strip-step.is-running small{color:#2563eb}
+.fc-strip-step.is-failed .fc-strip-dot{background:#ef4444;color:#fff}
+.fc-strip-line{width:44px;height:2px;background:#e3e3ea;border-radius:2px;margin-bottom:22px}
+.fc-strip-line.lit{background:#22c55e}
+@keyframes fc-pulse{0%,100%{box-shadow:0 0 0 0 rgba(59,130,246,.35)}50%{box-shadow:0 0 0 7px rgba(59,130,246,0)}}
+.fc-top-actions{display:flex;align-items:center;gap:12px}
+.fc-badge-btn{background:#fff7e8;border:1px solid #f5c66b;color:#b45309;border-radius:999px;padding:6px 14px;font-weight:600;cursor:pointer}
+.fc-progress{display:grid;gap:4px;font-size:12px;color:#55565e}
+.fc-progress-bar{width:130px;height:6px;background:#ececf1;border-radius:99px;overflow:hidden}
+.fc-progress-bar i{display:block;height:100%;background:#3b82f6;border-radius:99px;transition:width .4s}
+.fc-btn{background:#fff;border:1px solid #e3e3ea;border-radius:12px;padding:8px 16px;cursor:pointer;font-size:13.5px;color:#1c1d24}
+.fc-btn:hover{background:#f4f4f8}.fc-btn:disabled{opacity:.55;cursor:default}
+.fc-btn.primary{background:#17181f;color:#fff;border-color:#17181f;font-weight:600}
+.fc-error,.fc-notice{margin-top:12px;padding:10px 14px;border-radius:14px;font-size:13px}
+.fc-error{background:#fef2f2;border:1px solid #fecaca;color:#b91c1c}
+.fc-notice{background:#f0fdf4;border:1px solid #bbf7d0;color:#15803d}
+.fc-template{margin-top:14px;background:#fff;border:1px solid #ececf1;border-radius:18px;padding:14px 16px;display:grid;gap:12px;box-shadow:0 2px 14px rgba(20,20,40,.04)}
+.fc-template-tabs{display:flex;gap:8px}
+.fc-tab{border:1px solid #e3e3ea;background:#fbfbfc;border-radius:999px;padding:7px 16px;cursor:pointer;font-size:13.5px}
+.fc-tab.active{background:#17181f;color:#fff;border-color:#17181f;font-weight:600}
+.fc-form{display:flex;gap:10px;flex-wrap:wrap}
+.fc-input{flex:1;min-width:180px;border:1px solid #e3e3ea;border-radius:12px;padding:10px 14px;font-size:14px;background:#fbfbfc;color:#1c1d24}
+.fc-input.wide{flex:1 1 420px}
+.fc-form-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.fc-form-row .fc-input{flex:0 1 340px}
+.fc-goals{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.fc-goal-chip{border:1px solid #e3e3ea;background:#fff;border-radius:999px;padding:6px 14px;cursor:pointer;font-size:12.5px;color:#55565e;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fc-goal-chip.active{background:#eef2ff;color:#1c1d24;font-weight:600}
+.fc-board{display:flex;align-items:stretch;gap:0;margin-top:18px;overflow-x:auto;padding:8px 2px 20px}
+.fc-connector{flex:0 0 44px;display:grid;place-items:center;position:relative}
+.fc-connector::before{content:"";position:absolute;left:0;right:0;top:50%;height:2px;background:#d8d8e2}
+.fc-connector span{position:relative;width:22px;height:22px;border-radius:50%;background:#fff;border:1px solid #e3e3ea;color:#8a8b95;display:grid;place-items:center;font-size:13px}
+.fc-card{flex:1 0 272px;max-width:340px;background:#fff;border:1.5px solid #ececf1;border-radius:22px;padding:16px;display:flex;flex-direction:column;gap:12px;box-shadow:0 6px 24px rgba(20,20,40,.06)}
+.fc-board.is-advanced .fc-card{cursor:grab}
+.fc-card.is-waiting{border-color:#f5c66b;box-shadow:0 8px 28px rgba(245,158,11,.16)}
+.fc-card.is-running{border-color:#93c5fd}
+.fc-card.is-done{border-color:#bbf7d0}
+.fc-card.is-failed{border-color:#fecaca}
+.fc-card-head{display:flex;align-items:center;gap:9px}
+.fc-card-head strong{font-size:16px;flex:1}
+.fc-card-icon{width:32px;height:32px;border-radius:10px;background:#f4f4f8;display:grid;place-items:center;font-size:15px}
+.fc-state{font-size:11.5px;padding:3px 10px;border-radius:999px;background:#f0f0f5;color:#8a8b95}
+.fc-state.is-done{background:#dcfce7;color:#15803d}
+.fc-state.is-waiting{background:#fef3c7;color:#b45309}
+.fc-state.is-running{background:#dbeafe;color:#1d4ed8}
+.fc-state.is-failed{background:#fee2e2;color:#b91c1c}
+.fc-preview{flex:1;min-height:300px;display:flex;flex-direction:column;gap:8px}
+.fc-media{flex:1;border-radius:16px;overflow:hidden;background:#f4f4f8}
+.fc-media-el{width:100%;height:100%;min-height:300px;object-fit:cover;display:block}
+.fc-doc{flex:1;background:#fbfbfc;border:1px solid #f0f0f5;border-radius:16px;padding:14px;font-size:13.5px;line-height:1.7;white-space:pre-wrap;word-break:break-word;overflow-y:auto;max-height:380px}
+.fc-doc a{color:#2563eb}
+.fc-empty{flex:1;display:grid;place-items:center;color:#b6b7c0;font-size:13px;border:1.5px dashed #e8e8ef;border-radius:16px;padding:20px;text-align:center}
+.fc-pick-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;flex:1}
+.fc-pick{position:relative;border:2px solid transparent;border-radius:14px;overflow:hidden;padding:0;cursor:pointer;background:#f4f4f8}
+.fc-pick.picked{border-color:#3b82f6}
+.fc-pick-img{width:100%;height:150px;object-fit:cover;display:block}
+.fc-pick-tag{position:absolute;left:6px;bottom:6px;background:rgba(255,255,255,.92);border-radius:6px;padding:1px 7px;font-size:11px;color:#55565e}
+.fc-card-foot{display:flex;gap:8px;align-items:center;min-height:38px}
+.fc-card-foot .fc-btn{flex:1}
+.fc-accountbar{display:flex;align-items:center;gap:7px;margin-top:4px}
+.fc-avatar{width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,#a5b4fc,#f0abfc);color:#fff;display:grid;place-items:center;font-size:13px;font-weight:600;position:relative;border:2px solid #fff;box-shadow:0 2px 8px rgba(20,20,40,.12)}
+.fc-avatar.online::after{content:"";position:absolute;right:-1px;bottom:-1px;width:9px;height:9px;border-radius:50%;background:#22c55e;border:2px solid #fff}
+.fc-viewtoggle{display:flex;gap:4px;background:#ececf1;border-radius:999px;padding:3px;width:fit-content;margin:0 auto}
+.fc-viewtoggle button{border:none;background:transparent;border-radius:999px;padding:6px 20px;cursor:pointer;font-size:13px;color:#55565e}
+.fc-viewtoggle button.active{background:#fff;color:#1c1d24;font-weight:600;box-shadow:0 1px 6px rgba(20,20,40,.1)}

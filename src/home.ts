@@ -3,6 +3,7 @@
 // 项目/目标/技能/知识库/自动化为 agentos 独立视图，账号→chats（经 agentos-nav 事件通知 main.ts）。
 import { invoke } from "@tauri-apps/api/core";
 import { dispatchGoal } from "./agentos";
+import { renderFlowCanvas } from "./flowcanvas";
 
 type HomeGoal = {
   id: string; title: string; status: string; template?: string;
@@ -37,6 +38,7 @@ type Snap = {
 type View = "home" | "hub" | "approvals" | "runs" | "settings";
 
 let view: View = "home";
+let homeMode: "canvas" | "list" = "canvas"; // 方案C：首页默认浅色画布，旧总控降列表视图
 let overview: HomeOverview | null = null;
 let accounts: Account[] = [];
 let safety: Safety = { autoApprove: false, autoSwitch: false };
@@ -200,6 +202,7 @@ export type AgentosNavKey =
   | "kb" | "approvals" | "runs" | "settings" | "canvas" | "automation";
 
 const NAV_HIDDEN_KEY = "agentos-nav-hidden";
+let navMore = false;
 let navHidden = (() => {
   try { return localStorage.getItem(NAV_HIDDEN_KEY) === "1"; } catch { return false; }
 })();
@@ -219,26 +222,33 @@ export function renderAgentosNav(active: AgentosNavKey): string {
   }
   const pending = overview?.pendingApprovals.length ?? 0;
   const running = overview?.runningNodes.length ?? 0;
+  const ICONS: Record<string, string> = {
+    home: "⌂", canvas: "▦", accounts: "◎", projects: "▤", goals: "☰",
+    hub: "⬡", skills: "✦", kb: "▥", approvals: "✓", runs: "↺",
+    automation: "◷", settings: "⚙",
+  };
   const item = (label: string, key: AgentosNavKey, badge = 0) =>
-    `<button class="home-nav-item ${active === key ? "active" : ""}" data-agentos-nav="${key}" type="button">
-       <span>${label}</span>${badge > 0 ? `<span class="home-badge">${badge}</span>` : ""}
+    `<button class="home-nav-item ${active === key ? "active" : ""}" data-agentos-nav="${key}" type="button" title="${label}">
+       <span class="nav-ico">${ICONS[key] ?? "·"}</span><span>${label}</span>${badge > 0 ? `<span class="home-badge">${badge}</span>` : ""}
      </button>`;
+  // 一级只留 6 项（工作台/画布/Agent/任务/模板/设置），旧功能降二级「更多」不删
+  const primary: [string, AgentosNavKey, number][] = [
+    ["工作台", "home", pending], ["画布", "canvas", 0], ["Agent", "accounts", 0],
+    ["任务", "goals", running], ["模板", "skills", 0], ["设置", "settings", 0],
+  ];
+  const secondary: [string, AgentosNavKey, number][] = [
+    ["项目", "projects", 0], ["Hub", "hub", running], ["知识库", "kb", 0],
+    ["审批", "approvals", pending], ["记录", "runs", 0], ["自动化", "automation", 0],
+  ];
+  const showSecondary = navMore || secondary.some(([, k]) => k === active);
   return `<div class="agentos-nav-col">
     <nav class="home-nav" aria-label="AgentOS 导航">
-      ${item("总控", "home")}
-      ${item("项目", "projects")}
-      ${item("目标", "goals")}
-      ${item("Agent Hub", "hub", running)}
-      ${item("账号", "accounts")}
-      ${item("技能模式", "skills")}
-      ${item("知识库", "kb")}
-      ${item("创作工作台", "canvas")}
-      ${item("审批", "approvals", pending)}
-      ${item("运行记录", "runs")}
-      ${item("自动化", "automation")}
-      ${item("设置", "settings")}
+      ${primary.map(([l, k, b]) => item(l, k, b)).join("")}
+      <button class="home-nav-item" data-agentos-nav-more="1" type="button" title="更多功能">
+        <span class="nav-ico">···</span><span>更多</span></button>
+      ${showSecondary ? secondary.map(([l, k, b]) => item(l, k, b)).join("") : ""}
       <button class="home-nav-item agentos-nav-hide" data-agentos-nav-toggle="hide" type="button"
-        title="隐藏导航列（左侧留展开按钮）"><span>« 收起导航</span></button>
+        title="隐藏导航列（左侧留展开按钮）"><span class="nav-ico">«</span><span>收起</span></button>
     </nav>
   </div>`;
 }
@@ -507,7 +517,15 @@ function panelHtml(): string {
     : view === "approvals" ? approvalsHtml()
     : view === "runs" ? runsHtml()
     : view === "settings" ? settingsHtml()
-    : `${composerHtml()}${pendingPlanHtml()}${goalsHtml()}`;
+    : homeMode === "canvas"
+      ? `<div class="fc-viewtoggle">
+           <button class="active" data-home-mode="canvas" type="button">画布</button>
+           <button data-home-mode="list" type="button">列表</button>
+         </div>${renderFlowCanvas()}`
+      : `<div class="fc-viewtoggle">
+           <button data-home-mode="canvas" type="button">画布</button>
+           <button class="active" data-home-mode="list" type="button">列表</button>
+         </div>${composerHtml()}${pendingPlanHtml()}${goalsHtml()}`;
   return `<div class="home-wrap">
     <main class="home-main">
       ${accountBarHtml()}
@@ -780,6 +798,11 @@ async function loadSafety(): Promise<void> {
 document.addEventListener("click", (ev) => {
   const t = ev.target as HTMLElement;
   // 常驻导航（在 home-panel 之外也存在，须先于 home-panel 守卫处理）
+  if (t.closest("[data-agentos-nav-more]")) {
+    navMore = !navMore;
+    window.dispatchEvent(new CustomEvent("agentos-nav-rerender"));
+    return;
+  }
   const toggle = t.closest<HTMLElement>("[data-agentos-nav-toggle]")?.dataset.agentosNavToggle;
   if (toggle) { setNavHidden(toggle === "hide"); return; }
   const navKey = t.closest<HTMLElement>("[data-agentos-nav]")?.dataset.agentosNav as AgentosNavKey | undefined;
@@ -802,6 +825,8 @@ document.addEventListener("click", (ev) => {
     return;
   }
   if (!t.closest("#home-panel")) return;
+  const modeBtn = t.closest<HTMLElement>("[data-home-mode]");
+  if (modeBtn) { homeMode = modeBtn.dataset.homeMode as "canvas" | "list"; paint(); return; }
   const nav = t.closest<HTMLElement>("[data-home-nav]")?.dataset.homeNav;
   if (nav) {
     if (nav.startsWith("tab:")) {
