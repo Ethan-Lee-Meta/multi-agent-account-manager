@@ -152,14 +152,19 @@ pub fn builtin_patterns() -> Vec<PatternTemplate> {
     },
     PatternTemplate {
       key: "commerce_video".into(), name: "带货视频".into(),
-      description: "选品分析→选品确认→选题策划→带货剧本→剧本确认→分镜设计→关键帧出图→选图确认→图生视频→成片检查→发布文案".into(),
+      description: "选品分析→选品确认→选题策划→带货剧本→剧本确认→分镜设计→接触表定版→生成前Lint→关键帧出图→选图确认→图生视频→成片检查→发布文案".into(),
       // v2：关键帧/图生视频改 media_image/media_video 真实媒体节点
       // （旧版为 task 文本节点，只产出文字不产图/视频）；种子升级见 seed()
       // v3：Build #24 成片检查未过修复——口播字数/时长预算防尾音截断、
       // 字幕逐句落位、商品部件颜色逐项锁定、成片转写核对。
       // v4：Build #25 修复——媒体数量判定（不足判失败）、shot_range 默认
       // 覆盖全部分镜、拼接成片必需、选图逐图颜色清单核对。
-      version: 4, builtin: true, updated_at_ms: 0,
+      // v5：借鉴 8 Skills 视频流水线形态（raphaelbgr/ai-video-prompting、
+      // uniqaiapp/video-director、agbelemi/google-flow-scripting-skill，MIT，
+      // 只借形态、文案自写）——@Product 句柄+每镜自包含重述+相邻镜头
+      // 连续性审计、镜头纪律、生成前 Lint 门、接触表低清定版、成本预估
+      // 上限、结构化产物（storyboard/continuity/lint/cost）。
+      version: 5, builtin: true, updated_at_ms: 0,
       stages: vec![
         stage("product_analysis", "选品分析", "task", "选品", "商品信息/品类/价格带", "选品分析表", "none",
               "做选品分析：目标人群与使用场景、核心痛点、卖点排序（功能/价格/信任背书）、竞品对比、价格与佣金/利润空间、风险与合规红线（夸大宣传、功效承诺）。验收：给出推荐/不推荐结论与理由，卖点不超过 3 个且可被画面演示。", &[]),
@@ -172,15 +177,19 @@ pub fn builtin_patterns() -> Vec<PatternTemplate> {
         stage("confirm_script", "剧本确认", "approval", "用户", "口播剧本", "确认结果", "confirm",
               "人工确认剧本（钩子、卖点、价格话术、行动号召）后继续出图。", &["script"]),
         stage("storyboard", "分镜设计", "task", "视觉", "口播剧本", "分镜表+出图提示词", "none",
-              "把剧本拆成分镜：每镜头景别、主体动作、商品露出方式，并给出中文与英文出图提示词（竖屏 9:16、真实生活场景、商品清晰可辨）。每镜头时长=对应口播句时长+0.5 秒尾帧，不得把口播句硬塞进更短镜头；字幕逐句写原文并标起止秒（不是只写要点），供视频阶段烧录/挂字幕轨；另列商品部件颜色清单（盖、身、logo、配件分别写死颜色/材质，源自商品资产锁，未给标待确认），每镜提示词逐字复用该清单。验收：镜头数与剧本句数对应、每镜时长覆盖口播句、字幕逐句带时间、部件颜色清单齐全，商品每镜可辨认。", &["confirm_script"]),
+              "把剧本拆成分镜并输出结构化产物 storyboard.json（字段：shot_id/时长/景别/运镜/动作/口播句/字幕/商品露出/@Product 设定引用）+ continuity_ledger（相邻镜头衔接表：人物位置/服装/道具/空间/时间/商品朝向逐对核对）。先定义产品句柄 @Product：包装形态、部件颜色（盖/身/logo/配件）、logo 位置与大小、手持方式写成一段固定设定，后续每镜头提示词自包含逐字重述 @Product 设定（不依赖上文记忆，单镜拿出来也能生成一致商品）。镜头纪律：一镜头只用一种运镜、最多 2 个动作节拍；状态变化（开盖/使用前后/换装/物品出现消失）靠切镜实现，禁止在同一镜头内变形完成；说话者用标签（如【口播】/【人物A】）不用代词。每镜头景别、主体动作、商品露出方式，并给出中文与英文出图提示词（竖屏 9:16、真实生活场景、商品清晰可辨）。每镜头时长=对应口播句时长+0.5 秒尾帧，不得把口播句硬塞进更短镜头；字幕逐句写原文并标起止秒（不是只写要点），供视频阶段烧录/挂字幕轨；另列商品部件颜色清单（盖、身、logo、配件分别写死颜色/材质，源自商品资产锁，未给标待确认），每镜提示词逐字复用该清单。验收：storyboard.json 与 continuity_ledger 齐全、镜头数与剧本句数对应、每镜时长覆盖口播句、字幕逐句带时间、@Product 设定与部件颜色清单齐全且每镜自包含重述、镜头纪律（单运镜/≤2动作/状态切镜/说话者标签）逐镜达标，商品每镜可辨认。", &["confirm_script"]),
+        stage("contact_sheet", "接触表定版", "task", "视觉", "storyboard.json+continuity_ledger", "分镜接触表+成本预估", "none",
+              "做分镜接触表定版（先定版再花生成额度）：按镜头时长排格——4 秒镜头 2 格、6/8 秒 3 格、10 秒 2×2 四格，每格标镜头号/景别/动作节拍/@Product 露出面；先用低清/便宜模型或草图定版构图与衔接，定版通过后才进高清关键帧与视频，禁止直接高清抽卡。同时输出 cost_estimate：按「成片时长×每条合格所需尝试数×单价/额度」估算出图与视频总消耗并给出上限，超上限须回分镜删镜头或降规格，不得边生成边超支。验收：接触表覆盖全部镜头且格数合规格、continuity_ledger 相邻衔接无冲突、cost_estimate 有总数与上限。", &["storyboard"]),
+        stage("preflight_lint", "生成前Lint", "verify", "审核", "分镜接触表+剧本+storyboard.json", "lint_report", "review",
+              "生成前 Lint（不过不进生成）：逐项查并输出结构化 lint_report（每条：镜头号|严重度|规则|问题|改法）：①指令冲突（同镜多运镜、动作>2、状态变化未切镜、时长装不下口播句）；②夸大与违禁词、功效承诺；③价格/优惠口径与资产锁一致，未知价格不得写死；④字幕与口播逐句一致且带起止秒；⑤@Product 设定每镜自包含重述、logo/包装未被提示词改写；⑥相邻镜头连续性（人物/服装/道具/空间/商品朝向）与 continuity_ledger 一致；⑦cost_estimate 未超上限。任一严重项不通过，结论为不通过并指明回哪个阶段改，不得带病进入出图/视频。", &["contact_sheet"]),
         stage("keyframe", "素材/关键帧出图", "media_image", "视觉", "分镜表+出图提示词", "候选关键帧图", "none",
-              "按分镜提示词生成关键帧候选图（走生图能力池），每镜头至少 2 张候选，商品外观与卖点演示一致；商品部件颜色/材质逐项与分镜的部件颜色清单一致（盖、身、logo、配件分开核对），所有镜头共用同一外观锚点，任一部件变色即废图重出、不得混入候选。验收：每个分镜镜头至少 2 张候选（总数=镜头数×2，数量不足节点判失败重试）、候选图可并排对比，商品不变形、部件颜色逐镜一致、文字不乱码。", &["storyboard"]),
+              "按分镜提示词生成关键帧候选图（走生图能力池），每镜头至少 2 张候选，先按接触表低清定版构图再出高清候选，商品外观与卖点演示一致；每镜提示词自包含重述 @Product 设定（包装/颜色/logo 位置/手持方式）；商品部件颜色/材质逐项与分镜的部件颜色清单一致（盖、身、logo、配件分开核对），所有镜头共用同一外观锚点，任一部件变色即废图重出、不得混入候选。验收：每个分镜镜头至少 2 张候选（总数=镜头数×2，数量不足节点判失败重试）、候选图可并排对比，商品不变形、部件颜色逐镜一致、文字不乱码。", &["preflight_lint"]),
         stage("confirm_image", "选图确认", "approval", "用户", "候选关键帧图", "选定关键帧", "confirm",
               "人工并排选图确认采用版本后，才进入图生视频（避免视频额度浪费在废图上）。选图时逐图核对部件颜色清单：每张候选图按盖/身/logo/配件逐项与分镜部件颜色清单对照，任一部件颜色不一致（如深色盖配浅色盖混入）该图直接废弃不得选定，缺镜头候选须回关键帧节点补图；同时核对每个分镜镜头都有候选图，缺镜头不得进入图生视频。", &["keyframe"]),
         stage("video", "图生视频", "media_video", "视频", "选定关键帧+分镜表", "带货视频片段", "none",
-              "按镜头范围变量 shot_range（默认覆盖分镜全部镜头，可改目标变量）逐镜头图生视频（走视频能力池）：范围内每镜头各生成一段并标注镜头号，并必须另给 1 条按顺序拼接的完整成片（必需产物，不得以分段代替）；选定关键帧只作外观锚点，不得只复用单个镜头。每段时长不得短于对应口播句时长+0.5 秒尾帧，禁止 3 秒硬剪截断尾音，念不完就延长该段或回剧本删字；每段必须带逐句字幕（烧录进画面或附字幕轨，文字与剧本原文一致、时间与口播对齐），无字幕视为未完成；商品部件颜色全程与部件颜色清单一致，不得中途变色。镜头运动与口播节奏匹配，商品始终清晰，竖屏 9:16。验收：范围内镜头齐全且含拼接成片（段数+1，数量不足判失败）、每段时长覆盖口播句且尾音完整、字幕逐句存在并对齐、部件颜色逐镜一致、画面无明显变形、商品露出达标。", &["confirm_image"]),
+              "按镜头范围变量 shot_range（默认覆盖分镜全部镜头，可改目标变量）逐镜头图生视频（走视频能力池）：范围内每镜头各生成一段并标注镜头号，并必须另给 1 条按顺序拼接的完整成片（必需产物，不得以分段代替）；选定关键帧只作外观锚点，不得只复用单个镜头。每段时长不得短于对应口播句时长+0.5 秒尾帧，禁止 3 秒硬剪截断尾音，念不完就延长该段或回剧本删字；每段必须带逐句字幕（烧录进画面或附字幕轨，文字与剧本原文一致、时间与口播对齐），无字幕视为未完成；商品部件颜色全程与部件颜色清单一致，不得中途变色。镜头纪律：一镜头一运镜、最多 2 个动作节拍、状态变化靠切镜、说话者标签化；每段提示词自包含重述 @Product 设定，相邻段按 continuity_ledger 衔接（人物/道具/空间/商品朝向不跳变）。镜头运动与口播节奏匹配，商品始终清晰，竖屏 9:16。验收：范围内镜头齐全且含拼接成片（段数+1，数量不足判失败）、每段时长覆盖口播句且尾音完整、字幕逐句存在并对齐、部件颜色逐镜一致、画面无明显变形、商品露出达标。", &["confirm_image"]),
         stage("final_check", "成片检查", "verify", "审核", "视频片段+剧本", "成片检查表", "review",
-              "成片检查：必须先转写实际口播并逐句与剧本原文对照（转写不了标未验证，不得凭剧本假定口播正确），再查：钩子是否在前 3 秒、每句尾音是否完整未被截断、字幕是否存在且逐句与口播对齐、每段时长是否覆盖对应口播句、商品部件颜色是否逐镜一致、卖点演示是否清楚、价格与行动号召是否出现、有无违规词与夸大承诺。逐项给通过/不通过/未验证；任一项不通过，结论为不通过并指明要重跑的镜头号与改法，不得只给结论。", &["video"]),
+              "成片检查：必须先转写实际口播并逐句与剧本原文对照（转写不了标未验证，不得凭剧本假定口播正确），再查：钩子是否在前 3 秒、每句尾音是否完整未被截断、字幕是否存在且逐句与口播对齐、每段时长是否覆盖对应口播句、商品部件颜色是否逐镜一致、相邻镜头连续性审计（对照 continuity_ledger 查人物/服装/道具/空间/商品朝向跳变）、卖点演示是否清楚、价格与行动号召是否出现、有无违规词与夸大承诺。逐项给通过/不通过/未验证；任一项不通过，结论为不通过并指明要重跑的镜头号与改法，不得只给结论。", &["video"]),
         stage("publish_copy", "发布文案", "task", "策划", "成片检查表+卖点", "发布文案包", "none",
               "写发布文案包：标题（痛点+卖点）、正文卖点清单、话题标签、评论区置顶话术、购物车挂载提醒。验收：标题不夸大、标签与品类相关、行动号召与视频一致。", &["final_check"]),
       ],
@@ -342,6 +351,10 @@ pub fn builtin_commerce_skills() -> Vec<(&'static str, &'static str, &'static st
     // v4 预置（形态借鉴导演/带货剧情 Skill 研究，文案自写不抄原文）
     ("导演Skill", "参考片拆解→锚点锁帧→图生视频减法",
      "导演流程：1)拆参考片：钩子/机位焦段/布光材质/声场/反塑料护栏五维出参数表；2)编译成可复用规则（换商品只换主体，参数不变）；3)先出首帧候选，锚点前缀（材质/光源/色调）逐字复用锁一致性；4)图生视频减法：提示词只写 1 个机位运动+1 个微动+声音层，删虚词。吐稿前自检：锚点逐字一致、字数达标、无虚假承诺。"),
+    ("生成前Lint", "出图/视频前质检：冲突/违禁词/价格口径/字幕口播/Logo改写",
+     "生成前逐项检查并输出 lint_report（镜头号|严重度|规则|问题|改法）：同镜多运镜或动作过多、状态变化未切镜、时长装不下口播、夸大违禁词与功效承诺、价格口径与资产锁不一致、字幕与口播不一致、@Product 设定未逐镜重述或 logo 被改写、相邻镜头连续性冲突、成本预估超上限。严重项不过不进生成，指明回改阶段。形态借鉴开源视频 Skill 流水线（MIT），文案自写。"),
+    ("接触表定版", "分镜接触表规格+低清定版+成本预估上限",
+     "按镜头时长排接触表：4 秒 2 格、6/8 秒 3 格、10 秒 2×2 四格，标镜头号/景别/动作/@Product 露出面；先低清或草图定版构图与衔接，通过再高清生成。同步出 cost_estimate：成片时长×合格尝试数×单价，给总数与上限，超限先删镜头或降规格。形态借鉴开源视频 Skill 流水线（MIT），文案自写。"),
     ("带货剧情Skill", "卖点痛点→冲突反转→钩子→产品出场→转化收口",
      "剧情带货结构：先定产品卖点与人群痛点；前 3 秒冲突/反差钩子；人物关系张力承载植入，产品在痛点峰值出场演示；对比或证据收信任；价格锚点+行动号召收口。禁止编造参数与功效承诺，未知标待确认。"),
   ]
@@ -920,7 +933,7 @@ mod pattern_tests {
     let pats = builtin_patterns();
     let t = pats.iter().find(|p| p.key == "commerce_video").unwrap();
     validate_stages(&t.stages).unwrap();
-    assert_eq!(t.stages.len(), 11);
+    assert_eq!(t.stages.len(), 13);
     let gates: Vec<&str> = t.stages.iter()
       .filter(|s| s.kind == "approval").map(|s| s.title.as_str()).collect();
     assert_eq!(gates, ["选品确认", "剧本确认", "选图确认"]);
@@ -941,11 +954,20 @@ mod pattern_tests {
     assert!(prompt_of("video").contains("无字幕视为未完成"));
     assert!(prompt_of("video").contains("禁止 3 秒硬剪截断尾音"));
     assert!(prompt_of("final_check").contains("转写实际口播"));
+    // v5：8 Skills 形态——@Product/接触表/Lint门/成本/结构化产物
+    assert!(prompt_of("storyboard").contains("@Product"));
+    assert!(prompt_of("storyboard").contains("storyboard.json"));
+    assert!(prompt_of("storyboard").contains("continuity_ledger"));
+    assert!(prompt_of("contact_sheet").contains("cost_estimate"));
+    assert!(prompt_of("preflight_lint").contains("lint_report"));
+    assert!(prompt_of("preflight_lint").contains("不过不进生成"));
+    assert_eq!(t.stages.iter().find(|s| s.key == "keyframe").unwrap()
+      .depends_on, ["preflight_lint"]);
     // 一键创建目标展开：节点数=阶段数，依赖与契约段齐全
     let nodes = pattern_to_nodes(t);
     assert!(nodes.iter().all(|n| n.prompt.contains("禁止编造未给出的产品参数")
       && n.prompt.contains("待确认")), "带货节点缺禁编造约束");
-    assert_eq!(nodes.len(), 11);
+    assert_eq!(nodes.len(), 13);
     assert!(nodes.iter().all(|n| n.prompt.contains("[任务契约]")));
     let store = Store::open_memory().unwrap();
     ensure_tables(&store).unwrap();
@@ -954,17 +976,17 @@ mod pattern_tests {
     let count: i64 = store.conn.query_row(
       "SELECT COUNT(*) FROM task_nodes WHERE goal_id=?1",
       params![goal.id], |r| r.get(0)).unwrap();
-    assert_eq!(count, 11);
+    assert_eq!(count, 13);
     // 预置技能种子幂等：重复 ensure 不重复、不覆盖
     ensure_tables(&store).unwrap();
     let skills: i64 = store.conn.query_row(
       "SELECT COUNT(*) FROM skills WHERE id LIKE 'builtin:%'",
       [], |r| r.get(0)).unwrap();
-    assert_eq!(skills, 4);
+    assert_eq!(skills, 8);
     let items: i64 = store.conn.query_row(
       "SELECT COUNT(*) FROM skill_collection_items WHERE collection_id='builtin:commerce-skills'",
       [], |r| r.get(0)).unwrap();
-    assert_eq!(items, 4);
+    assert_eq!(items, 8);
   }
 
   #[test]
@@ -977,16 +999,16 @@ mod pattern_tests {
        WHERE key='commerce_video'", []).unwrap();
     ensure_tables(&store).unwrap();
     let upgraded = load_template(&store, "commerce_video").unwrap();
-    assert_eq!(upgraded.version, 4);
+    assert_eq!(upgraded.version, 5);
     assert!(upgraded.stages.iter()
       .any(|s| s.key == "keyframe" && s.kind == "media_image"));
     // 用户编辑升版后不被种子覆盖
     store.conn.execute(
-      "UPDATE pattern_templates SET version=5, stages_json='[]'
+      "UPDATE pattern_templates SET version=6, stages_json='[]'
        WHERE key='commerce_video'", []).unwrap();
     ensure_tables(&store).unwrap();
     let kept = load_template(&store, "commerce_video").unwrap();
-    assert_eq!(kept.version, 5);
+    assert_eq!(kept.version, 6);
     assert!(kept.stages.is_empty());
   }
 

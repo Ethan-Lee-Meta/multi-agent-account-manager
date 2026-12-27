@@ -726,7 +726,7 @@ pub async fn agentos_dispatch_plan(
               params![goal_id], |r| r.get::<_, String>(0)).unwrap_or_default())
           }).unwrap_or_default();
           if input.trim().is_empty() { String::new() } else {
-            format!("\n\n【商品资产锁·全程一致】\n{}\n以上商品信息为唯一事实源：外观/卖点/价格/合规红线每步保持一致，未知标待确认不得编造。商品部件颜色/材质（盖、身、logo、配件）逐项锁定，出图与视频每镜复用同一清单，任一部件变色即废图/废段重做。", input.trim())
+            format!("\n\n【商品资产锁·全程一致】\n{}\n以上商品信息为唯一事实源：外观/卖点/价格/合规红线每步保持一致，未知标待确认不得编造。商品部件颜色/材质（盖、身、logo、配件）逐项锁定，出图与视频每镜复用同一清单，任一部件变色即废图/废段重做。以 @Product 句柄指代该商品：每镜头提示词自包含重述包装/颜色/logo 位置/手持方式，相邻镜头按 continuity_ledger 衔接；一镜头一运镜、≤2 动作、状态变化切镜。", input.trim())
           }
         } else { String::new() };
         super::canvas::substitute_vars(

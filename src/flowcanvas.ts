@@ -22,7 +22,7 @@ type Node = { id: string; title: string; kind: string; status: string; output?: 
 type StageDef = { key: string; label: string; icon: string; match: string[] };
 const COMMERCE_STAGES: StageDef[] = [
   { key: "pick", label: "选品", icon: "🛍", match: ["选品", "选题"] },
-  { key: "script", label: "剧本", icon: "✎", match: ["剧本", "分镜"] },
+  { key: "script", label: "剧本", icon: "✎", match: ["剧本", "分镜", "接触表", "Lint"] },
   { key: "image", label: "出图", icon: "▦", match: ["出图", "关键帧", "选图"] },
   { key: "video", label: "出视频", icon: "▶", match: ["图生视频", "成片"] },
   { key: "publish", label: "发布", icon: "↗", match: ["发布"] },
