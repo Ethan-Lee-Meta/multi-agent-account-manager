@@ -433,6 +433,64 @@ pub struct DispatchItem {
   /// 真实媒体生成节点：""=文本 / "image" / "video"。前端据此走媒体
   /// 回填校验（回复无图片/视频链接或附件时节点明确失败，不假装完成）。
   pub media_kind: String,
+  /// 期望媒体数量（关键帧=镜头数×2候选；视频=镜头段数+1拼接成片）。
+  /// 0=无法从分镜推断，前端只查至少 1 个。不足判失败可重试，不假装完成
+  /// （Build #25 关键帧 4/16、镜头7/8未生成却画布100%）。
+  pub expected_media_count: usize,
+  pub shot_count: usize,
+}
+
+/// 从分镜/剧本产出推断镜头数：取「镜头N/第N镜」最大值或「N镜/N个镜头」。
+pub fn parse_shot_count(text: &str) -> usize {
+  let chars: Vec<char> = text.chars().collect();
+  let num_after = |i: usize| -> Option<usize> {
+    let mut j = i;
+    while j < chars.len() && (chars[j] == ' ' || chars[j] == '第') { j += 1; }
+    let mut n = 0usize; let mut any = false;
+    while j < chars.len() && chars[j].is_ascii_digit() {
+      n = n * 10 + chars[j] as usize - '0' as usize; any = true; j += 1;
+    }
+    if any && (1..=30).contains(&n) { Some(n) } else { None }
+  };
+  let mut best = 0usize;
+  for i in 0..chars.len() {
+    if chars[i] == '镜' && i + 1 < chars.len() && chars[i + 1] == '头' {
+      if let Some(n) = num_after(i + 2) { best = best.max(n); }
+    }
+    // N镜 / N个镜头（总数表述）
+    if chars[i].is_ascii_digit() {
+      let mut j = i; let mut n = 0usize;
+      while j < chars.len() && chars[j].is_ascii_digit() {
+        n = n * 10 + chars[j] as usize - '0' as usize; j += 1;
+      }
+      let rest: String = chars[j..chars.len().min(j + 3)].iter().collect();
+      if (rest.starts_with('镜') || rest.starts_with("个镜头"))
+        && (1..=30).contains(&n) { best = best.max(n); }
+    }
+  }
+  best
+}
+
+/// shot_range 覆盖镜头数："1-6"→6、"3"→1、"1,3,5"→3；无法解析→0。
+pub fn shot_range_count(range: &str) -> usize {
+  let r = range.trim();
+  if let Some((a, b)) = r.split_once('-') {
+    if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+      if b >= a && a >= 1 { return b - a + 1; }
+    }
+    return 0;
+  }
+  r.split([',', '，', '、', ' ']).filter(|x| x.trim().parse::<usize>().is_ok()).count()
+}
+
+pub fn expected_media_count(media_kind: &str, shot_count: usize, range_count: usize) -> usize {
+  match media_kind {
+    "image" if shot_count > 0 => shot_count * 2,
+    // 每镜头一段 + 1 条拼接成片（必需产物）
+    "video" if range_count > 0 => range_count + 1,
+    "video" if shot_count > 0 => shot_count + 1,
+    _ => 0,
+  }
 }
 
 /// 节点是否真实媒体生成（纯逻辑）：新模板 kind=media_image/media_video；
@@ -588,7 +646,29 @@ pub async fn agentos_dispatch_plan(
         s, &goal_id, &node.id, "user", &node_prompt).map(|_| ())
     });
     let media_kind = media_kind_for(&goal_template, &node.kind, &node.title);
+    // 镜头数：优先分镜/剧本节点产出，其次全部节点产出
+    let shot_count = with_store(&app, |s| {
+      let all = super::load_nodes(s, &goal_id)?;
+      let mut best = 0usize;
+      for n in &all {
+        if n.title.contains("分镜") || n.title.contains("剧本") {
+          best = best.max(parse_shot_count(&n.output));
+        }
+      }
+      if best == 0 {
+        for n in &all { best = best.max(parse_shot_count(&n.output)); }
+      }
+      Ok(best)
+    }).unwrap_or(0);
+    let vars_for_range = with_store(&app, |s| {
+      Ok(super::round7::merged_vars(s, &goal_id))
+    }).unwrap_or_default();
+    let range_count = vars_for_range.get("shot_range")
+      .map(|v| shot_range_count(v)).unwrap_or(0);
+    let expected_count = expected_media_count(media_kind, shot_count, range_count);
     items.push(DispatchItem {
+      expected_media_count: expected_count,
+      shot_count,
       media_kind: media_kind.to_string(),
       node_id: node.id,
       title: node.title,
@@ -607,25 +687,31 @@ pub async fn agentos_dispatch_plan(
             super::round10::spec_anchor_context(s, &goal_id),
             super::round10::magentic_context(s, &goal_id)))
         }).unwrap_or_default();
-        // 镜头范围变量 shot_range（目标变量，可在变量面板改，如 "1-6"/"3"）；
-        // 未设置默认镜头 1-6，避免只复用选定的镜头 7 关键帧生成一段。
+        // 镜头范围变量 shot_range（目标变量，可改，如 "1-6"/"3"）；
+        // 未设置默认覆盖分镜全部镜头（Build #25 固定1-6漏镜头7/8）。
         let shot_range = vars.get("shot_range").map(|v| v.trim().to_string())
-          .filter(|v| !v.is_empty()).unwrap_or_else(|| "1-6".into());
+          .filter(|v| !v.is_empty())
+          .unwrap_or_else(|| if shot_count > 0 {
+            format!("1-{shot_count}")
+          } else { "全部分镜镜头（按分镜表实际镜头数）".into() });
         let video_instruction = format!(
           "\n\n【媒体生成·逐镜头】本次生成镜头范围：镜头 {shot_range}。\
            请按分镜表逐镜头生成视频（不要只给提示词或分镜文字）：\
            范围内每个镜头各生成一段，逐段标注「镜头N」并给出视频链接或以视频附件返回；\
-           能拼接时另给拼接成片，不能拼接时分段产出并说明顺序。\
+           必须另给 1 条按顺序拼接的完整成片（拼接成片为必需产物，不得以分段代替；确实无法拼接须明确说明原因，该节点将被判未完成）。\
            上游选定关键帧（如镜头 7 候选）只作商品外观/画风锚点参考，\
            不得只复用该镜头、不得跳过范围内镜头；每段商品清晰、竖屏 9:16、\
            镜头运动与口播节奏匹配。每段时长不得短于对应口播句时长+0.5 秒尾帧，\
            禁止硬剪截断尾音；每段必须带逐句字幕（烧录或字幕轨，与剧本原文一致\
            并与口播对齐），无字幕视为未完成；商品部件颜色（盖/身/logo/配件）\
-           全程与资产锁一致，不得中途变色。缺某镜头关键帧时按分镜提示词补生成该镜头画面再动起来，并注明。");
+           全程与资产锁一致，不得中途变色。缺某镜头关键帧时按分镜提示词补生成该镜头画面再动起来，并注明。产出视频数量须为范围内镜头段数+1条拼接成片，数量不足将被判失败重试。");
         let media_instruction = match media_kind {
-          "image" => "\n\n【媒体生成】请直接生成图片（不要只给提示词或文字描述），\
-                      生成后给出图片链接或以图片附件返回；每镜头至少 2 张候选；\
-                      商品部件颜色/材质逐项与资产锁一致，任一部件变色即废图重出。".to_string(),
+          "image" => format!("\n\n【媒体生成】请直接生成图片（不要只给提示词或文字描述），\
+                      生成后给出图片链接或以图片附件返回；覆盖分镜全部{}镜头、每镜头至少 2 张候选，\
+                      共至少 {} 张，逐张标注镜头号；数量不足将被判失败重试。\
+                      商品部件颜色/材质逐项与资产锁一致，任一部件变色即废图重出。",
+                      if shot_count > 0 { shot_count.to_string() } else { " ".into() },
+                      if expected_count > 0 { expected_count.to_string() } else { "镜头数×2".into() }),
           "video" => video_instruction,
           _ => String::new(),
         };
@@ -1065,6 +1151,19 @@ mod tests {
     assert_eq!(media_kind_for("commerce_video", "task", "带货剧本"), "");
     assert_eq!(media_kind_for("research", "task", "图生视频"), "");
     assert_eq!(media_kind_for("peer", "task", "执行分析"), "");
+  }
+
+  #[test]
+  fn shot_count_and_expected_media() {
+    assert_eq!(parse_shot_count("分镜45秒8镜 镜头1 镜头8"), 8);
+    assert_eq!(parse_shot_count("共6个镜头"), 6);
+    assert_eq!(parse_shot_count("无镜头信息"), 0);
+    assert_eq!(shot_range_count("1-6"), 6);
+    assert_eq!(shot_range_count("3"), 1);
+    assert_eq!(expected_media_count("image", 8, 0), 16);
+    assert_eq!(expected_media_count("video", 8, 0), 9);
+    assert_eq!(expected_media_count("video", 8, 6), 7);
+    assert_eq!(expected_media_count("", 8, 0), 0);
   }
 
   #[test]

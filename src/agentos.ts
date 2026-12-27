@@ -15,7 +15,7 @@ type Node = { id: string; title: string; kind: string; status: string;
   dependsOn?: string[]; prompt?: string };
 type DispatchItem = { nodeId: string; title: string; kind: string;
   providerId: string; accountUuid: string; prompt: string; config?: string;
-  mediaKind?: string };
+  mediaKind?: string; expectedMediaCount?: number; shotCount?: number };
 type GTrace = { id: string; nodeTitle: string; kind: string; status: string;
   startedAtMs: number; durationMs: number; inputSummary: string;
   outputSummary: string; retries: number; error: string; source: string };
@@ -11334,6 +11334,18 @@ async function dispatchWithFailover(
             `media_missing:节点「${item.title}」未生成真实${item.mediaKind === "image" ? "图片" : "视频"}：` +
             `账号回复未包含${item.mediaKind === "image" ? "图片" : "视频"}链接/附件（只有文字）。` +
             `该账号可能不支持生成，请换生图/视频账号后从此节点重跑。回复摘要：${reply.slice(0, 120)}`);
+        }
+        // 数量判定（Build #25：关键帧4/16、视频缺镜头7/8却100%）：
+        // 期望数由后端按分镜镜头数算（图=镜头×2，视频=段数+1拼接成片），
+        // 不足判失败可重试，不标完成。去重后计数。
+        const expected = item.expectedMediaCount ?? 0;
+        const got = new Set(mediaUrls).size;
+        if (expected > 0 && got < expected) {
+          throw new Error(
+            `media_incomplete:节点「${item.title}」媒体数量不足：期望至少 ${expected} 个` +
+            `${item.mediaKind === "image" ? "候选图（每镜头2张）" : "视频（每镜头一段+1条拼接成片）"}` +
+            `${item.shotCount ? `，分镜共 ${item.shotCount} 镜头` : ""}，实际只回填 ${got} 个。` +
+            `节点判失败，可重试/换账号重跑补齐，不得以部分产出冒充完成。`);
         }
       }
       const passed = item.kind !== "verify" || /通过|pass/i.test(reply);
