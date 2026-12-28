@@ -17900,15 +17900,15 @@ html[data-theme="dark"] .update-grace-banner {
 .fc-wrap{min-height:100%;background:#f7f7f9;background-image:radial-gradient(#e3e3ea 1px,transparent 1px);background-size:22px 22px;color:#1c1d24;padding:14px 18px 18px;box-sizing:border-box;font-size:14px}
 .fc-topbar{display:flex;align-items:center;gap:20px;flex-wrap:wrap;background:rgba(255,255,255,.85);border:1px solid #ececf1;border-radius:18px;padding:10px 16px;box-shadow:0 2px 14px rgba(20,20,40,.04)}
 .fc-title{display:grid;gap:2px}.fc-title strong{font-size:17px}
-.fc-meta{color:#8a8b95;font-size:12px}
+.fc-meta{color:#5f6069;font-size:12px}
 .fc-flowstrip{display:flex;align-items:center;gap:6px;flex:1;justify-content:center;min-width:320px}
 .fc-strip-step{display:grid;justify-items:center;gap:1px;background:none;border:none;cursor:pointer;color:#55565e;font-size:13px;padding:2px 4px}
-.fc-strip-step small{font-size:11px;color:#a3a4ae}
-.fc-strip-dot{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:#ececf1;color:#8a8b95;font-size:12.5px;font-weight:600}
+.fc-strip-step small{font-size:11px;color:#5f6069}
+.fc-strip-dot{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:#ececf1;color:#55565e;font-size:12.5px;font-weight:600}
 .fc-strip-step.is-done .fc-strip-dot{background:#22c55e;color:#fff}
-.fc-strip-step.is-done small{color:#16a34a}
+.fc-strip-step.is-done small{color:#15803d}
 .fc-strip-step.is-waiting .fc-strip-dot{background:#f59e0b;color:#fff}
-.fc-strip-step.is-waiting small{color:#d97706}
+.fc-strip-step.is-waiting small{color:#b45309}
 .fc-strip-step.is-running .fc-strip-dot{background:#3b82f6;color:#fff;animation:fc-pulse 1.6s infinite}
 .fc-strip-step.is-running small{color:#2563eb}
 .fc-strip-step.is-failed .fc-strip-dot{background:#ef4444;color:#fff}
@@ -17941,7 +17941,7 @@ html[data-theme="dark"] .update-grace-banner {
 .fc-board{display:flex;align-items:stretch;gap:0;margin-top:18px;overflow-x:auto;padding:8px 2px 20px}
 .fc-connector{flex:0 0 44px;display:grid;place-items:center;position:relative}
 .fc-connector::before{content:"";position:absolute;left:0;right:0;top:50%;height:2px;background:#d8d8e2}
-.fc-connector span{position:relative;width:22px;height:22px;border-radius:50%;background:#fff;border:1px solid #e3e3ea;color:#8a8b95;display:grid;place-items:center;font-size:13px}
+.fc-connector span{position:relative;width:22px;height:22px;border-radius:50%;background:#fff;border:1px solid #e3e3ea;color:#55565e;display:grid;place-items:center;font-size:13px}
 .fc-card{flex:1 0 272px;max-width:340px;background:#fff;border:1.5px solid #ececf1;border-radius:22px;padding:16px;display:flex;flex-direction:column;gap:12px;box-shadow:0 6px 24px rgba(20,20,40,.06)}
 .fc-board.is-advanced .fc-card{cursor:grab}
 .fc-card.is-waiting{border-color:#f5c66b;box-shadow:0 8px 28px rgba(245,158,11,.16)}
@@ -17951,7 +17951,7 @@ html[data-theme="dark"] .update-grace-banner {
 .fc-card-head{display:flex;align-items:center;gap:9px}
 .fc-card-head strong{font-size:16px;flex:1}
 .fc-card-icon{width:32px;height:32px;border-radius:10px;background:#f4f4f8;display:grid;place-items:center;font-size:15px}
-.fc-state{font-size:11.5px;padding:3px 10px;border-radius:999px;background:#f0f0f5;color:#8a8b95}
+.fc-state{font-size:11.5px;padding:3px 10px;border-radius:999px;background:#f0f0f5;color:#55565e}
 .fc-state.is-done{background:#dcfce7;color:#15803d}
 .fc-state.is-waiting{background:#fef3c7;color:#b45309}
 .fc-state.is-running{background:#dbeafe;color:#1d4ed8}
@@ -17961,7 +17961,7 @@ html[data-theme="dark"] .update-grace-banner {
 .fc-media-el{width:100%;height:100%;min-height:300px;object-fit:cover;display:block}
 .fc-doc{flex:1;background:#fbfbfc;border:1px solid #f0f0f5;border-radius:16px;padding:14px;font-size:13.5px;line-height:1.7;white-space:pre-wrap;word-break:break-word;overflow-y:auto;max-height:380px}
 .fc-doc a{color:#2563eb}
-.fc-empty{flex:1;display:grid;place-items:center;color:#b6b7c0;font-size:13px;border:1.5px dashed #e8e8ef;border-radius:16px;padding:20px;text-align:center}
+.fc-empty{flex:1;display:grid;place-items:center;color:#6b7280;font-size:13px;border:1.5px dashed #e8e8ef;border-radius:16px;padding:20px;text-align:center}
 .fc-pick-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;flex:1}
 .fc-pick{position:relative;border:2px solid transparent;border-radius:14px;overflow:hidden;padding:0;cursor:pointer;background:#f4f4f8}
 .fc-pick.picked{border-color:#3b82f6}
@@ -18001,3 +18001,15 @@ html[data-theme="dark"] .update-grace-banner {
 .home-approval-thumbs{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0}
 .home-approval-thumb{width:140px;height:140px;min-height:140px;flex:0 0 auto;display:block;object-fit:cover;border-radius:8px;background:#f1f5f9}
 .home-approval-video{width:280px;max-width:100%;aspect-ratio:16/9;min-height:158px;display:block;border-radius:8px;background:#0f172a}
+
+/* 2026-12-29 第一批：失败分类/等待可见/审批点名/空状态/等宽数字 */
+.fc-cost,.fc-elapsed,.fc-progress,.fc-tpl-meta,.home-elapsed,.home-estimate{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.fc-waiting{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;background:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;border-radius:12px;padding:8px 12px;font-size:12.5px}
+.fc-failure{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;border-radius:12px;padding:8px 12px;font-size:12.5px}
+.fc-fail-tag{font-weight:700;background:#fee2e2;border-radius:999px;padding:1px 9px}
+.fc-approval-summary{display:grid;gap:6px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:12px;padding:8px 12px;font-size:12.5px}
+.fc-irreversible{font-weight:700;color:#b91c1c}
+.fc-empty-state{margin-top:18px;background:#fff;border:1.5px dashed #d8d8e2;border-radius:22px;padding:28px;display:grid;gap:12px;justify-items:start}
+.fc-empty-state strong{font-size:17px}
+.fc-steps,.home-steps{margin:0;padding-left:20px;display:grid;gap:4px;font-size:13.5px;color:#55565e;line-height:1.6}
+.home-steps{margin:8px 0}

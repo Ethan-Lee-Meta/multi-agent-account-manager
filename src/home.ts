@@ -4,6 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { dispatchGoal } from "./agentos";
 import { renderFlowCanvas } from "./flowcanvas";
+import { classifyFailure, formatElapsed, isIrreversibleAction } from "./failure";
 
 type HomeGoal = {
   id: string; title: string; status: string; template?: string;
@@ -136,6 +137,10 @@ async function refresh(): Promise<void> {
     ]);
     if (ov.status === "fulfilled") {
       overview = ov.value;
+      const nowMs = Date.now();
+      const live = new Set(ov.value.runningNodes.map((n) => n.nodeId));
+      for (const id of live) if (!hubRunningSince.has(id)) hubRunningSince.set(id, nowMs);
+      for (const id of [...hubRunningSince.keys()]) if (!live.has(id)) hubRunningSince.delete(id);
       if (ov.value.safety) safety = ov.value.safety;
     } else {
       errors.push(`总览加载失败（agentos_home_overview）：${String(ov.reason)}`);
@@ -178,6 +183,14 @@ async function refresh(): Promise<void> {
     paint();
   }
 }
+
+const hubRunningSince = new Map<string, number>();
+setInterval(() => {
+  for (const el of document.querySelectorAll<HTMLElement>("[data-home-elapsed]")) {
+    const since = hubRunningSince.get(el.dataset.homeElapsed ?? "");
+    if (since) el.textContent = `已用时 ${formatElapsed(Date.now() - since)}`;
+  }
+}, 1000);
 
 // 运行中有节点/派发时定时刷新（仅首页可见时），paint 保留输入焦点
 setInterval(() => {
@@ -364,7 +377,8 @@ function goalDetailHtml(goalId: string): string {
     ${detailError ? `<div class="home-error">${esc(detailError)}</div>` : ""}
     <div class="aos-grid">
       ${detailNodes.map((n) => `<div class="aos-item"><span class="aos-title">${esc(n.title)}</span>
-        <span class="aos-meta">${esc(n.kind)} · ${esc(statusLabel(n.status))}</span>
+        <span class="aos-meta">${esc(n.kind)} · ${esc(statusLabel(n.status))}${n.status === "failed"
+          ? ` · 失败分类：${esc(classifyFailure(n.output ?? "").label)}（${esc(classifyFailure(n.output ?? "").advice)}）` : ""}</span>
         ${n.output ? `<details><summary class="aos-meta">产出全文</summary>
           <pre class="home-pre">${esc(n.output)}</pre></details>` : ""}</div>`).join("")
         || `<div class="aos-empty">暂无节点</div>`}
@@ -398,7 +412,11 @@ function goalsHtml(): string {
           · ${new Date(g.createdAtMs).toLocaleString()}</span>
         ${goalDetailHtml(g.id)}
       </div>`).join("")}</div>`
-    : `<div class="aos-empty">暂无进行中的目标，在上方输入研究主题开始。</div>`}
+    : `<div class="aos-empty">暂无进行中的目标。
+        <ol class="home-steps"><li>在上方输入研究主题</li>
+        <li>点「指挥官拆子题」生成可编辑清单</li>
+        <li>确认子题并创建，批准计划后派发</li></ol>
+        <button class="aos-btn primary" id="home-empty-start" type="button">开始：填写研究主题</button></div>`}
   </section>`;
 }
 
@@ -407,7 +425,7 @@ function hubHtml(): string {
   return `<section class="aos-card"><h3>Agent Hub · 运行中的账号会话</h3>
     ${rows.length ? `<div class="aos-grid">${rows.map((n) => `
       <div class="aos-item"><span class="aos-title">${esc(n.title)}</span>
-      <span class="aos-meta">目标：${esc(n.goalTitle)} · 节点 ${esc(n.nodeId.slice(0, 8))}… · ${esc(statusLabel(n.status))}</span></div>`).join("")}</div>`
+      <span class="aos-meta">目标：${esc(n.goalTitle)} · 正在执行「${esc(n.title)}」，等待账号回复 · <span class="home-elapsed" data-home-elapsed="${esc(n.nodeId)}">已用时 ${formatElapsed(Date.now() - (hubRunningSince.get(n.nodeId) ?? Date.now()))}</span></span></div>`).join("")}</div>`
     : `<div class="aos-empty">当前没有运行中的节点。派发目标后，正在执行的账号会话会出现在这里。</div>`}
   </section>`;
 }
@@ -418,8 +436,14 @@ function approvalsHtml(): string {
     const urls = p.mediaUrls ?? [];
     const imgs = urls.filter((u) => /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(u));
     const vids = urls.filter((u) => /\.(mp4|mov|webm)(\?|$)/i.test(u));
+    const goalRow = (overview?.goals ?? []).find((g) => g.id === p.goalId);
+    const irreversible = isIrreversibleAction(p.title);
     return `<div class="aos-item"><span class="aos-title">${esc(p.title)}</span>
       <span class="aos-meta">目标：${esc(p.goalTitle)}（${esc(templateLabel(p.template))}）</span>
+      <div class="aos-meta">待确认动作：批准「${esc(p.title)}」后继续派发下游
+        · ${urls.length ? `${urls.length} 件产物（图 ${imgs.length} / 视频 ${vids.length}）` : "1 件文本内容"}
+        ${goalRow ? `· 目标预算已用 ≈${goalRow.budgetSpent}/${goalRow.budgetLimit} 次（估算）` : ""}</div>
+      ${irreversible ? `<div class="home-error">不可逆动作：批准后将对外发布/发送，无法撤回，请确认内容无误再批准。</div>` : ""}
       <div class="aos-meta"><strong>待确认内容：</strong></div>
       <pre class="home-pre">${esc(p.content || "（上游尚无产出，确认前请先检查上游节点）")}</pre>
       ${imgs.length ? `<div class="home-approval-thumbs">${imgs.map((u) =>
@@ -845,6 +869,12 @@ document.addEventListener("click", (ev) => {
     return;
   }
   if (t.closest("#home-refresh")) { void refresh(); return; }
+  if (t.closest("#home-empty-start")) {
+    const input = document.getElementById("home-topic") as HTMLInputElement | null;
+    input?.scrollIntoView({ behavior: "smooth", block: "center" });
+    input?.focus();
+    return;
+  }
   if (t.closest("#home-plan")) { void planWithCommander(); return; }
   if (t.closest("#home-create")) { void createResearch(); return; }
   if (t.closest("#home-approve-dispatch")) { void approveAndDispatch(); return; }

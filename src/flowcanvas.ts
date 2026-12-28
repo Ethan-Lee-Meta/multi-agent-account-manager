@@ -6,6 +6,7 @@
 // 安全默认值（自动审批/自动切号默认关）不在此层触碰。
 import { invoke } from "@tauri-apps/api/core";
 import { dispatchGoal } from "./agentos";
+import { classifyFailure, formatElapsed, isIrreversibleAction } from "./failure";
 
 type Goal = { id: string; title: string; input?: string; status: string; template?: string;
   budgetLimit: number; budgetSpent: number; createdAtMs: number };
@@ -77,6 +78,7 @@ let takeIdx: Record<string, number> = {}; // v4 多 take A/B 当前预览序号
 let offsets: Record<string, { x: number; y: number }> = {};
 // 模板表单（只填 3 个字段，其余待确认不编造）
 let tpl: "commerce_video" | "research" = "commerce_video";
+const runningSince = new Map<string, number>(); // nodeId -> 首次见 running 时刻
 let fName = ""; let fPrice = ""; let fPoint = ""; let fTopic = "";
 
 function esc(s: string): string {
@@ -128,8 +130,20 @@ async function refresh(): Promise<void> {
     nodes = await invoke<Node[]>("agentos_list_nodes", { goalId: g.id })
       .catch(() => nodes);
   } else nodes = [];
+  const now = Date.now();
+  for (const n of nodes) {
+    if (["running", "active"].includes(n.status)) {
+      if (!runningSince.has(n.id)) runningSince.set(n.id, now);
+    } else runningSince.delete(n.id);
+  }
   paint();
 }
+setInterval(() => {
+  for (const el of document.querySelectorAll<HTMLElement>("[data-fc-elapsed]")) {
+    const since = runningSince.get(el.dataset.fcElapsed ?? "");
+    if (since) el.textContent = `已用时 ${formatElapsed(Date.now() - since)}`;
+  }
+}, 1000);
 setInterval(() => {
   if (!document.getElementById("flow-canvas")) return;
   if (busy || (overview?.runningNodes.length ?? 0) > 0
@@ -217,6 +231,11 @@ function stageCard(def: StageDef, idx: number, stageNodes: Node[],
   const accObj = accounts.find((a) => a.uuid === accNode?.accountUuid) ?? account();
   const off = offsets[def.key] ?? { x: 0, y: 0 };
   const approval = approvals[0];
+  const runningNode = stageNodes.find((n) => ["running", "active"].includes(n.status));
+  const failedNode = stageNodes.find((n) => ["failed", "rejected"].includes(n.status));
+  const failCls = failedNode ? classifyFailure(failedNode.output ?? "") : null;
+  const apprIrreversible = approval
+    ? isIrreversibleAction(`${def.label} ${approval.title}`) : false;
   return `<article class="fc-card is-${state}" data-fc-card="${def.key}"
     style="transform:translate(${off.x}px,${off.y}px)">
     <header class="fc-card-head">
@@ -231,15 +250,31 @@ function stageCard(def: StageDef, idx: number, stageNodes: Node[],
         <span class="fc-meta">${esc(accObj.providerId)}</span>` : ""}
     </div>
     <div class="fc-preview">${previewHtml(def, stageNodes, approvals, state)}</div>
+    ${state === "running" && runningNode ? `<div class="fc-waiting" role="status">
+      <span>正在执行「${esc(runningNode.title)}」，等待账号回复…</span>
+      <span class="fc-elapsed" data-fc-elapsed="${esc(runningNode.id)}">已用时 ${formatElapsed(Date.now() - (runningSince.get(runningNode.id) ?? Date.now()))}</span>
+    </div>` : ""}
+    ${state === "failed" && failCls ? `<div class="fc-failure" role="alert">
+      <span class="fc-fail-tag">失败分类：${esc(failCls.label)}</span>
+      <span>${esc(failCls.advice)}</span>
+    </div>` : ""}
+    ${approval ? `<div class="fc-approval-summary">
+      <span>待确认：${def.key === "image" ? "选定图片" : `批准「${esc(approval.title)}」`}
+        · ${(approval.mediaUrls?.length ?? 0) > 0 ? `${approval.mediaUrls!.length} 件产物` : "1 件内容"}
+        · 预估 ≈${estCost(stageNodes)} 次调用
+        ${accObj ? `· 账号 ${esc(accObj.providerId)}${accObj.alias ? `（${esc(accObj.alias)}）` : ""}` : ""}</span>
+      ${apprIrreversible ? `<span class="fc-irreversible">不可逆动作：批准后将对外发布/发送，无法撤回，请确认内容无误</span>` : ""}
+    </div>` : ""}
     <div class="fc-card-foot">
       ${approval ? `
         <button class="fc-btn" data-fc-reject="${esc(approval.nodeId)}" type="button">否决</button>
         <button class="fc-btn primary" data-fc-approve="${esc(approval.nodeId)}" type="button">
           ${def.key === "image" ? "确认此图" : "确认通过"} ✓</button>`
       : state === "failed" ? `
-        <span class="fc-meta">此步失败</span>
-        <button class="fc-btn" data-fc-retry="${def.key}" type="button" ${busy ? "disabled" : ""}>↻ 重试此步</button>
-        <button class="fc-btn primary" data-fc-retry-other="${def.key}" type="button" ${busy ? "disabled" : ""}
+        <button class="fc-btn ${failCls?.retrySameChannel ? "primary" : ""}" data-fc-retry="${def.key}" type="button"
+          ${busy || !failCls?.retrySameChannel ? "disabled" : ""}
+          title="${failCls?.retrySameChannel ? "同账号重试此步" : `同账号重试已禁用：${esc(failCls?.advice ?? "")}`}">↻ 重试此步</button>
+        <button class="fc-btn ${failCls?.retrySameChannel ? "" : "primary"}" data-fc-retry-other="${def.key}" type="button" ${busy ? "disabled" : ""}
           title="换一个在线账号重试">换账号重试</button>`
       : `<span class="fc-meta">${stageNodes.length
           ? stageNodes.map((n) => esc(n.title)).join(" · ")
@@ -389,11 +424,20 @@ function html(): string {
         <button class="fc-goal-chip ${g?.id === x.id ? "active" : ""}"
           data-fc-goal="${esc(x.id)}" type="button">${esc(x.title)}</button>`).join("")}
     </div>` : ""}
-    <div class="fc-board ${advanced ? "is-advanced" : "is-locked"}">
+    ${g ? `<div class="fc-board ${advanced ? "is-advanced" : "is-locked"}">
       ${grouped.map((x, i) => `
         ${i ? `<div class="fc-connector" aria-hidden="true"><span>+</span></div>` : ""}
         ${stageCard(x.def, i, x.sn, x.sa)}`).join("")}
-    </div>
+    </div>` : `<section class="fc-empty-state">
+      <strong>还没有流程，从一个模板开始</strong>
+      <ol class="fc-steps">
+        <li>在上方选模板（带货视频 / 研究报告），填商品名或研究主题</li>
+        <li>点「一键铺开流程」，先看待确认计划再批准</li>
+        <li>批准后点「派发执行」，在画布上看每步产物与状态</li>
+      </ol>
+      <button class="fc-btn primary" id="fc-empty-start" type="button">开始：填写上方模板</button>
+      <span class="fc-meta">模板画廊与 Skill 导入为可选次要入口，不填也能先铺开</span>
+    </section>`}
     <div class="fc-accountbar" title="账号（在线绿点）">
       ${accounts.length ? accounts.map((a) => `
         <span class="fc-avatar ${a.authState === "authenticated" ? "online" : ""}"
@@ -557,6 +601,12 @@ document.addEventListener("click", (ev) => {
   const tplBtn = t.closest<HTMLElement>("[data-fc-tpl]");
   if (tplBtn) { tpl = tplBtn.dataset.fcTpl as typeof tpl; paint(); return; }
   if (t.closest("#fc-create")) { void createFromTemplate(); return; }
+  if (t.closest("#fc-empty-start")) {
+    document.querySelector<HTMLInputElement>("#fc-name, #fc-topic")
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    document.querySelector<HTMLInputElement>("#fc-name, #fc-topic")?.focus();
+    return;
+  }
   if (t.closest("#fc-dispatch")) { void dispatch(); return; }
   if (t.closest("#fc-advanced")) { advanced = !advanced; paint(); return; }
   if (t.closest("#fc-pending")) {

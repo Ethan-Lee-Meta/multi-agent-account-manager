@@ -1,6 +1,7 @@
 // AgentOS「目标」视图：任务图/事件账本/知识库/定时的最小可用界面。
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { classifyFailure, failureTag } from "./failure";
 
 // 后端失败事件（Webhook/触发失败）→ 系统通知
 void listen<{ title: string; detail: string }>("agentos-failure", (ev) => {
@@ -2166,7 +2167,9 @@ function panelHtml(): string {
           ? `<div class="aos-meta" style="color:#f87171">无候选图：上游尚未产出图片链接/附件，不要盲目批准；先重跑关键帧出图节点。</div>` : ""}`;
     }
     return `<div class="aos-item"><div class="aos-meta"><strong>${esc(n.title)}</strong>
-     （${esc(n.kind)}）— ${esc(statusZh[n.status] ?? n.status)}
+     （${esc(n.kind)}）— ${esc(statusZh[n.status] ?? n.status)}${n.status === "failed"
+       ? ` <span class="aos-badge">失败分类：${esc(classifyFailure(n.output ?? "").label)}</span>
+          <span>${esc(classifyFailure(n.output ?? "").advice)}</span>` : ""}
      ${n.status === "awaiting_approval"
        ? `<button class="aos-btn primary" data-agentos-approve="${n.id}">批准</button>` : ""}
      <button class="aos-btn" data-agentos-rerun="${n.id}">从此节点重跑</button>
@@ -11099,7 +11102,7 @@ async function dispatchWithFailover(
     { goalId: selected, nodeId: item.nodeId });
   if (!gate.allowed) {
     gatedNodes.add(item.nodeId);
-    message = `节点「${item.title}」被派发闸口拦截：${gate.note}` +
+    message = `【确认卡】节点「${item.title}」被派发闸口拦截：${gate.note}` +
       `（审批门 ${gate.gateId.slice(0, 8)}…，在耐久审批门卡片批准后重新派发）`;
     return;
   }
@@ -11112,7 +11115,7 @@ async function dispatchWithFailover(
       kind: item.kind }).catch(() => null);
   if (routed && !routed.allowed) {
     gatedNodes.add(item.nodeId);
-    message = `节点「${item.title}」高风险被 ModelRouter 拦截：${routed.note}` +
+    message = `【确认卡】节点「${item.title}」高风险被 ModelRouter 拦截：${routed.note}` +
       `（审批门 ${routed.gateId.slice(0, 8)}…，批准后重新派发）`;
     return;
   }
@@ -11139,7 +11142,7 @@ async function dispatchWithFailover(
     { goalId: selected, nodeId: item.nodeId, prompt }).catch(() => null);
   if (budget && !budget.allowed) {
     gatedNodes.add(item.nodeId);
-    message = `节点「${item.title}」被硬预算熔断：${budget.note}` +
+    message = `【预算耗尽】节点「${item.title}」被硬预算熔断：${budget.note}` +
       "（节点已退回 pending，调整预算后重新派发）";
     return;
   }
@@ -11198,12 +11201,12 @@ async function dispatchWithFailover(
     // 无池候选且落点账号已知 Ineligible：明确失败，不切回重蹈覆辙
     if (!acc && ineligible.some((a) => a.providerId === pid
         && a.accountUuid === uuid)) {
-      failures.push(`账号 ${pid} 协议派发已知不符合资格（Ineligible），已排除出派发候选；`
+      failures.push(`【确定性拒绝】账号 ${pid} 协议派发已知不符合资格（Ineligible），已排除出派发候选；`
         + "请换其他账号，或在账号池手动开关该账号清除标记后重试（网页模式不受影响）");
       break;
     }
     if (!pid || !uuid) {
-      failures.push("未指派账号且账号池为空：请填派发 providerId+uuid 或把账号加入账号池后重跑");
+      failures.push("【确定性拒绝】未指派账号且账号池为空：请填派发 providerId+uuid 或把账号加入账号池后重跑");
       break;
     }
     if (acc) tried.add(acc.id);
@@ -11498,7 +11501,8 @@ async function dispatchWithFailover(
       }
       if (reason) lastTimeout = { reason,
         partial: (e as Error & { partial?: string }).partial ?? "" };
-      failures.push(`${acc ? acc.label || acc.id.slice(0, 6) : pid}: ${msg}`);
+      const cls = classifyFailure(msg);
+      failures.push(`【${cls.label}】${acc ? acc.label || acc.id.slice(0, 6) : pid}: ${msg}`);
       // 资格失败标记必须落池：画布派发走 fallback 单账号、账号常不在池
       // 里，旧版只在 acc 存在时 pool_report，标记从未写入，默认派发与
       // 换账号重试反复切回已知 Ineligible 小豆（v6 实测根因）。
@@ -11524,7 +11528,7 @@ async function dispatchWithFailover(
             toAccount: "下一个账号", reason: msg.slice(0, 200) })
           .catch(() => null);
         if (dec && !dec.allowed) {
-          message = `节点「${item.title}」账号失败：${msg}。${dec.note}`;
+          message = `【${cls.label}】节点「${item.title}」账号失败：${msg}。${cls.advice}。${dec.note}`;
           recordTrace("failed", "", msg, failures.length);
           break;
         }
@@ -11545,7 +11549,7 @@ async function dispatchWithFailover(
       { nodeId: item.nodeId, cost: 1, passed: false,
         output: `失败：${failures.join(" | ")}` }).catch(() => {});
   }
-  recordTrace("failed", "", failures.join(" | "), failures.length);
+  recordTrace("failed", "", `${failureTag(failures[failures.length - 1] ?? "")} ${failures.join(" | ")}`, failures.length);
   throw new Error(`全部账号派发失败：${failures.join(" | ")}`);
 }
 
