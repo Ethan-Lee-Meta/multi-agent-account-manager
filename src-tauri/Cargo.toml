@@ -9,6 +9,15 @@ homepage = "https://diehao.ldjx7.qzz.io"
 name = "multi_agent_account_manager_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# Compile-speed stage 1 (2026-12-28): the single ~186k-line main crate
+# recompiles whole on any template change; more codegen units parallelize
+# codegen and opt-level 2 trims LLVM passes. Estimated local build
+# 45m -> 27-36m, to be verified by same-change timing. Runtime cost is
+# negligible for this WebView/IO-bound app. No LTO (would slow linking).
+[profile.release]
+codegen-units = 128
+opt-level = 2
+
 [build-dependencies]
 tauri-build = { version = "=2.7.5", features = [] }
 
