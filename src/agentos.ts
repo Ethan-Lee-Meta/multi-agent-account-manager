@@ -10807,8 +10807,11 @@ export function renderAgentosTab(view?: AgentosPanelView): string {
 }
 
 
-type SnapMsg = { role: string; content: string; status: string; createdAtMs: number;
+type SnapMsg = { id?: string; role: string; content: string; status: string;
+  createdAtMs: number;
   error?: string | null;
+  pendingApproval?: { summary?: string;
+    options?: { value?: string; label?: string }[] } | null;
   media?: { kind: string; url: string; localPath?: string | null }[] };
 type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[] };
 
@@ -10856,6 +10859,7 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number,
   // 双策略：run=总时长上限，idle=内容不再增长的停滞上限（0=不限）；
   // 超时错误带 run_timeout:/idle_timeout: 前缀与 partial 部分产物。
   const started = Date.now();
+  const rejectedApprovals = new Set<string>();
   let lastContent = "";
   let lastChange = Date.now();
   for (;;) {
@@ -10872,8 +10876,24 @@ async function waitReply(providerId: string, uuid: string, sinceMs: number,
         ? `account_error:账号 ${providerId} 登录已失效（needs_auth），请重新登录后重试`
         : `account_error:账号派发失败：${failed.error || failed.content || failed.status}`);
     }
-    if (since.some((m) => m.status === "waiting_approval")) {
-      throw new Error(`account_error:账号 ${providerId} 等待授权确认（waiting_approval），请到该账号会话处理后重试`);
+    const waitAppr = since.find((m) => m.status === "waiting_approval");
+    if (waitAppr) {
+      // 派发子调用触发的交互确认卡（Muse 工具授权等）不暴露到审批、
+      // 也不该整节点失败：自动选拒绝项，让账号不用该工具继续回复；
+      // 无拒绝项才明确失败并命名确认内容，可重试/换账号。
+      const rej = waitAppr.pendingApproval?.options?.find((o) =>
+        /reject|deny|decline|refuse|拒绝|取消|不允许/i
+          .test(`${o.value ?? ""} ${o.label ?? ""}`));
+      if (rej?.value && waitAppr.id && !rejectedApprovals.has(waitAppr.id)) {
+        rejectedApprovals.add(waitAppr.id);
+        await invoke("resolve_direct_approval",
+          { providerId, uuid, msgId: waitAppr.id, decision: rej.value })
+          .catch(() => null);
+        continue;
+      }
+      throw new Error(`account_error:账号 ${providerId} 等待授权确认`
+        + `（${waitAppr.pendingApproval?.summary || "交互确认卡"}），`
+        + "无可自动拒绝项，请到该账号会话处理后重试或换账号");
     }
     const msg = since.filter((m) =>
       m.content.trim() || (m.media?.length ?? 0) > 0).pop();
@@ -10964,7 +10984,11 @@ async function dispatchAll(): Promise<void> {
     const toPolicy = await invoke<TimeoutPolicy>("agentos_timeout_policy_get",
       { goalId: selected }).catch(() => null);
     const goalTitle = goals.find((g) => g.id === selected)?.title ?? "";
-    const memCtx = useMem
+    // 带货目标不注入跨目标记忆：旧带货的镜头/口播验证内容曾混入新目标
+    // 选品产物（v6 实测）；商品参数只认本目标输入与上游产物。
+    const isCommerce = goals.find((g) => g.id === selected)?.template
+      === "commerce_video";
+    const memCtx = useMem && !isCommerce
       ? await invoke<string>("agentos_memory_context", { query: goalTitle, topK: 5 }).catch(() => "")
       : "";
     gatedNodes.clear();
@@ -11231,10 +11255,16 @@ async function dispatchWithFailover(
         const expected = item.expectedMediaCount ?? 0;
         let urls = extractMediaUrls(reply, item.mediaKind);
         let noGain = 0;
-        const maxRounds = Math.min(12, (item.shotCount ?? 4) + 2);
+        // 每批只补 2 个镜头（图 4 张/视频 1 段）：v6 实测每批仍一次要
+        // 全部缺失 7 镜头×2=14 张，与首轮同病，账号单轮上限下回填 1 张
+        // 后两批无新增停。分小批逐批累计才补得满。
+        const batchShots = item.mediaKind === "image" ? 2 : 1;
+        const maxRounds = Math.min(20, expected + 4);
         for (let round = 0; urls.length < expected && round < maxRounds
-            && noGain < 2; round++) {
-          const miss = missingShots(item, urls.length);
+            && noGain < 3; round++) {
+          const missAll = missingShots(item, urls.length);
+          const miss = { shots: missAll.shots.slice(0, batchShots),
+            splice: missAll.splice && missAll.shots.length <= batchShots };
           const missText = miss.shots.length
             ? `镜头 ${miss.shots.join("、")}` : "剩余媒体";
           if (!(await stepTick())) return;
@@ -11249,8 +11279,10 @@ async function dispatchWithFailover(
               + `${item.mediaKind === "image" ? "（每镜头 2 张候选）" : "（每镜头 1 段）"}`
               + `${miss.splice ? "，并另给 1 条拼接成片" : ""}，`
               + "逐个标注镜头号，不要重复已生成的镜头；其余要求（@Product 设定、"
-              + "部件颜色、字幕、时长）与上一轮任务一致。原任务：\n"
-              + prompt.slice(0, 6000),
+              + "部件颜色、字幕、时长）与上一轮任务一致。"
+              + `本批只生成这 ${miss.shots.length || 1} 个镜头，`
+              + "不要一次生成全部缺失镜头。原任务（节选）：\n"
+              + prompt.slice(0, 2000),
             attachments: undefined });
           const fill = await waitReply(pid, uuid, fillSince, runSecs, idleSecs);
           const before = urls.length;
@@ -11467,6 +11499,20 @@ async function dispatchWithFailover(
       if (reason) lastTimeout = { reason,
         partial: (e as Error & { partial?: string }).partial ?? "" };
       failures.push(`${acc ? acc.label || acc.id.slice(0, 6) : pid}: ${msg}`);
+      // 资格失败标记必须落池：画布派发走 fallback 单账号、账号常不在池
+      // 里，旧版只在 acc 存在时 pool_report，标记从未写入，默认派发与
+      // 换账号重试反复切回已知 Ineligible 小豆（v6 实测根因）。
+      if (!acc && pid && uuid && isIneligibleNote(msg)) {
+        const poolNow = await invoke<PoolAcc[]>("agentos_pool_list")
+          .catch(() => [] as PoolAcc[]);
+        const exist = poolNow.find((a) => a.providerId === pid
+          && a.accountUuid === uuid);
+        const target = exist ?? await invoke<PoolAcc>("agentos_pool_add",
+          { providerId: pid, accountUuid: uuid, label: pid })
+          .catch(() => null);
+        if (target) await invoke("agentos_pool_report",
+          { id: target.id, ok: false, note: msg }).catch(() => {});
+      }
       if (acc) {
         await invoke("agentos_pool_report",
           { id: acc.id, ok: false, note: msg }).catch(() => {});

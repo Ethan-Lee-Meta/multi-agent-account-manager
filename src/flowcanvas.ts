@@ -442,10 +442,29 @@ async function createFromTemplate(): Promise<void> {
 }
 
 async function dispatch(): Promise<void> {
-  const g = goal(); const acc = account();
+  const g = goal(); let acc = account();
   error = ""; notice = "";
   if (!g) { error = "先一键铺开一个流程"; paint(); return; }
   if (!acc) { error = "无可用账号，先到账号页登录"; paint(); return; }
+  // 默认账号已知协议派发 Ineligible（如小豆）时自动换其他在线账号，
+  // 不再每轮默认派发都先撞一次资格失败（v6 实测选品默认小豆失败）。
+  const pool = await invoke<{ providerId: string; accountUuid: string;
+    note: string }[]>("agentos_pool_list").catch(() => []);
+  const bad = new Set(pool
+    .filter((a) => /ineligible/i.test(a.note ?? "")
+      || (a.note ?? "").includes("不符合资格"))
+    .map((a) => `${a.providerId}|${a.accountUuid}`));
+  if (bad.has(`${acc.providerId}|${acc.uuid}`)) {
+    const next = accounts.find((a) => a.authState === "authenticated"
+      && !bad.has(`${a.providerId}|${a.uuid}`));
+    if (!next) {
+      error = "默认账号已知不符合资格且无其他可用在线账号，先登录另一个账号再试";
+      paint(); return;
+    }
+    accountKey = `${next.providerId}|${next.uuid}`;
+    acc = next;
+    notice = `默认账号已知不符合资格，已自动换 ${next.providerId} 账号派发。`;
+  }
   busy = "dispatch"; paint();
   try {
     await dispatchGoal(g.id, acc.providerId, acc.uuid);
