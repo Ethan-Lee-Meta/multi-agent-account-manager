@@ -1343,6 +1343,10 @@ pub mod desktop_browser_login {
   use serde::{Deserialize, Serialize};
   use serde_json::{json, Value};
   use sha2::{Digest, Sha256};
+  // HashMap only used by windows/macos cookie-key caches in this module;
+  // unconditional import warns on Linux, deleting it breaks Windows build.
+  #[cfg(any(windows, target_os = "macos"))]
+  use std::collections::HashMap;
   use std::collections::HashSet;
   use std::path::{Path, PathBuf};
   use std::time::{Duration, SystemTime, UNIX_EPOCH};

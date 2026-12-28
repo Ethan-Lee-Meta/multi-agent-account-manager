@@ -148,7 +148,7 @@ impl SessionManager {
     };
     #[cfg(windows)]
     let all_specs = self
-      .read_windows_cookie_specs_for_hosts(app, key, hosts)
+      .read_windows_cookie_specs_for_hosts(app, key, _hosts)
       .await
       .unwrap_or_default();
     #[cfg(not(any(target_os = "macos", windows)))]
