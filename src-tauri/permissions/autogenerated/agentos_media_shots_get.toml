@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-agentos-media-shots-get"
+description = "Enables the agentos_media_shots_get command without any pre-configured scope."
+commands.allow = ["agentos_media_shots_get"]
+
+[[permission]]
+identifier = "deny-agentos-media-shots-get"
+description = "Denies the agentos_media_shots_get command without any pre-configured scope."
+commands.deny = ["agentos_media_shots_get"]

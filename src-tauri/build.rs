@@ -210,6 +210,8 @@ const APP_COMMANDS: &[&str] = &[
   "agentos_kb_import_url",
   "agentos_kb_list",
   "agentos_dispatch_plan",
+  "agentos_media_shots_get",
+  "agentos_media_shots_record",
   "agentos_webhook_config",
   "agentos_webhook_start",
   "agentos_webhook_stop",

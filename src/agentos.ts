@@ -2,6 +2,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { classifyFailure, failureTag } from "./failure";
+import { STRUCTURED_MAX_RETRIES, structuredFeedbackPrompt,
+  validateStructuredOutput } from "./structured";
 
 // 后端失败事件（Webhook/触发失败）→ 系统通知
 void listen<{ title: string; detail: string }>("agentos-failure", (ev) => {
@@ -16,7 +18,8 @@ type Node = { id: string; title: string; kind: string; status: string;
   dependsOn?: string[]; prompt?: string };
 type DispatchItem = { nodeId: string; title: string; kind: string;
   providerId: string; accountUuid: string; prompt: string; config?: string;
-  mediaKind?: string; expectedMediaCount?: number; shotCount?: number };
+  mediaKind?: string; expectedMediaCount?: number; shotCount?: number;
+  templateKey?: string; templateVersion?: number };
 type GTrace = { id: string; nodeTitle: string; kind: string; status: string;
   startedAtMs: number; durationMs: number; inputSummary: string;
   outputSummary: string; retries: number; error: string; source: string };
@@ -10856,6 +10859,78 @@ function missingShots(item: DispatchItem, got: number):
   return { shots, splice: item.mediaKind === "video" && got <= total };
 }
 
+// 媒体逐镜头状态（确定性流水线幂等续跑）：后端 idempotency_keys 逐镜头
+// 落账（幂等键=目标+节点+镜头+模板版本）。派发/重试/换账号前先
+// recovery pass 查状态，已完成镜头跳过、只补缺失；每批回填立即落账，
+// 中断/超时 partial 也不丢。shotCount 未知（0）时无法逐镜头映射，
+// 回退既有按数量补发。媒体引用按生成顺序归属到未完成镜头（与
+// missingShots 的顺序前提一致），图每镜头 2 候选、视频 1 段、
+// 镜头 0=拼接成片。
+type MediaShotState = {
+  shots: { shot: number; refs: string[]; candidateCount: number;
+    done: boolean; key: string }[];
+  doneShots: number[]; missingShots: number[];
+  spliceDone: boolean; totalRefs: number;
+};
+
+function mediaShotApplicable(item: DispatchItem): boolean {
+  return !!item.mediaKind && (item.expectedMediaCount ?? 0) > 0
+    && (item.shotCount ?? 0) > 0;
+}
+
+function mediaShotArgs(item: DispatchItem) {
+  return { goalId: selected, nodeId: item.nodeId,
+    templateKey: item.templateKey ?? "",
+    templateVersion: item.templateVersion ?? 0,
+    mediaKind: item.mediaKind ?? "", shotCount: item.shotCount ?? 0 };
+}
+
+async function fetchMediaShotState(item: DispatchItem):
+  Promise<MediaShotState | null> {
+  if (!mediaShotApplicable(item)) return null;
+  return invoke<MediaShotState>("agentos_media_shots_get",
+    mediaShotArgs(item)).catch(() => null);
+}
+
+// 已落账引用按镜头序（拼接成片殿后）。
+function mediaStateRefs(state: MediaShotState | null): string[] {
+  if (!state) return [];
+  return [...state.shots]
+    .sort((a, b) => (a.shot === 0 ? 99 : a.shot) - (b.shot === 0 ? 99 : b.shot))
+    .flatMap((s) => s.refs);
+}
+
+// 把新回填引用归属到未完成镜头并落账，返回合并后状态；落账失败
+// 返回原状态（数量门仍按回复计数兜底，不冒充已持久化）。
+async function recordMediaRefs(item: DispatchItem,
+  state: MediaShotState, refs: string[]): Promise<MediaShotState> {
+  const known = new Set(mediaStateRefs(state));
+  const fresh = refs.filter((r) => !known.has(r));
+  if (!fresh.length) return state;
+  const quota = item.mediaKind === "image" ? 2 : 1;
+  const counts = new Map(state.shots.map((s) => [s.shot, s.refs.length]));
+  const targets = [...state.missingShots];
+  if (item.mediaKind === "video" && !state.spliceDone) targets.push(0);
+  const records: { shot: number; refs: string[] }[] = [];
+  let i = 0;
+  for (const shot of targets) {
+    const need = quota - (counts.get(shot) ?? 0);
+    if (need <= 0 || i >= fresh.length) continue;
+    records.push({ shot, refs: fresh.slice(i, i + need) });
+    i += need;
+  }
+  if (!records.length) return state;
+  return invoke<MediaShotState>("agentos_media_shots_record",
+    { ...mediaShotArgs(item), records }).catch(() => state);
+}
+
+async function recordReplyMedia(item: DispatchItem,
+  state: MediaShotState | null, text: string):
+  Promise<MediaShotState | null> {
+  if (!state || !item.mediaKind) return state;
+  return recordMediaRefs(item, state, extractMediaUrls(text, item.mediaKind));
+}
+
 async function waitReply(providerId: string, uuid: string, sinceMs: number,
   timeoutSecs = 360, idleSecs = 0): Promise<string> {
   // 轮询快照，等该账号出现新的 assistant 完成消息（流式自动回填）。
@@ -11172,7 +11247,28 @@ async function dispatchWithFailover(
   const failures: string[] = [];
   let lastTimeout: { reason: string; partial: string } | null = null;
   const maxAttempts = policy.maxAttempts > 0 ? policy.maxAttempts : 99;
+  // 媒体逐镜头状态（跨尝试/换账号共享，落账在后端幂等键表）
+  let mediaState: MediaShotState | null = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    // Recovery pass：每次尝试（含换账号重试）派发前先查逐镜头状态。
+    // 已达数量门→直接用落账媒体续跑完成，不再派发任何镜头（也不需
+    // 账号/步数）；部分完成→首发只点名缺失镜头，已完成镜头不重发。
+    mediaState = await fetchMediaShotState(item) ?? mediaState;
+    const mediaExpected = item.expectedMediaCount ?? 0;
+    const recoveredReply = mediaState && mediaExpected > 0
+      && mediaState.totalRefs >= mediaExpected
+      ? `【续跑恢复】节点「${item.title}」媒体已逐镜头落账 `
+        + `${mediaState.totalRefs}/${mediaExpected}（完成镜头 `
+        + `${mediaState.doneShots.join("、") || "无"}`
+        + `${item.mediaKind === "video"
+          ? `，拼接成片${mediaState.spliceDone ? "已完成" : "未完成"}` : ""}），`
+        + `按幂等键跳过重复派发。\n【媒体附件】\n`
+        + mediaStateRefs(mediaState).join("\n")
+      : "";
+    if (recoveredReply) {
+      message = `节点「${item.title}」媒体已落账 `
+        + `${mediaState!.totalRefs}/${mediaExpected}，续跑跳过重复生成`;
+    }
     const fresh = await invoke<PoolAcc[]>("agentos_pool_list").catch(() => pool);
     // 阶段4 fallback 顺序：治理策略配置靠前优先，未配置按负载（lastOk）
     const gov = await invoke<{ fallbackOrder: string[] }>(
@@ -11199,22 +11295,23 @@ async function dispatchWithFailover(
     const uuid = (attempt === 0 && !routedBad && routed?.accountUuid)
       || acc?.accountUuid || item.accountUuid || fallbackUuid;
     // 无池候选且落点账号已知 Ineligible：明确失败，不切回重蹈覆辙
-    if (!acc && ineligible.some((a) => a.providerId === pid
+    // （媒体已全部落账的续跑不派发，不受账号状态影响）
+    if (!recoveredReply && !acc && ineligible.some((a) => a.providerId === pid
         && a.accountUuid === uuid)) {
       failures.push(`【确定性拒绝】账号 ${pid} 协议派发已知不符合资格（Ineligible），已排除出派发候选；`
         + "请换其他账号，或在账号池手动开关该账号清除标记后重试（网页模式不受影响）");
       break;
     }
-    if (!pid || !uuid) {
+    if (!recoveredReply && (!pid || !uuid)) {
       failures.push("【确定性拒绝】未指派账号且账号池为空：请填派发 providerId+uuid 或把账号加入账号池后重跑");
       break;
     }
-    if (acc) tried.add(acc.id);
-    // 每次账号尝试发送计一步（故障转移换号也计）
-    if (!(await stepTick())) return;
+    if (acc && !recoveredReply) tried.add(acc.id);
+    // 每次账号尝试发送计一步（故障转移换号也计；续跑跳过不计）
+    if (!recoveredReply && !(await stepTick())) return;
     try {
       // 第十一轮 LLMToolSelector：派发前选工具子集注入（每节点一次）
-      if (attempt === 0) {
+      if (attempt === 0 && !recoveredReply) {
         const sel = await invoke<{ enabled: boolean; mode: string }>(
           "agentos_tool_selector_get", { goalId: selected })
           .catch(() => null);
@@ -11241,10 +11338,40 @@ async function dispatchWithFailover(
           if (applied?.context) prompt = `${applied.context}\n${prompt}`;
         }
       }
-      const since = Date.now();
-      await invoke("send_direct_message",
-        { providerId: pid, uuid, content: prompt, attachments: undefined });
-      let reply = await waitReply(pid, uuid, since, runSecs, idleSecs);
+      // 部分落账续跑：首发只点名缺失镜头（覆盖 prompt 里「全部镜头」
+      // 的媒体指令），已完成镜头按幂等键跳过、不重复生成。
+      let sendPrompt = prompt;
+      if (!recoveredReply && mediaState && mediaState.totalRefs > 0) {
+        const miss = mediaState.missingShots;
+        sendPrompt = `${prompt}\n\n【续跑·逐镜头幂等】镜头 `
+          + `${mediaState.doneShots.join("、") || "无"} 已完成并落账，`
+          + "不要重复生成这些镜头（上文「全部镜头」要求以本段为准）。"
+          + `本轮只生成缺失镜头 ${miss.join("、") || "无"}`
+          + `${item.mediaKind === "image" ? "（每镜头 2 张候选）" : "（每镜头 1 段）"}`
+          + `${item.mediaKind === "video" && !mediaState.spliceDone
+            ? "，并另给 1 条按顺序拼接的完整成片" : ""}，`
+          + "逐个标注镜头号。已完成媒体引用（仅作外观/画风一致性参考，"
+          + `不要重新生成）：\n${mediaStateRefs(mediaState).join("\n")}`;
+        message = `节点「${item.title}」续跑：已落账 `
+          + `${mediaState.totalRefs}/${mediaExpected}，只补缺失镜头 `
+          + `${miss.join("、") || "无"}`;
+      }
+      let reply = recoveredReply;
+      if (!recoveredReply) {
+        const since = Date.now();
+        try {
+          await invoke("send_direct_message",
+            { providerId: pid, uuid, content: sendPrompt, attachments: undefined });
+          reply = await waitReply(pid, uuid, since, runSecs, idleSecs);
+        } catch (e) {
+          // 超时/中断 partial 媒体先落账再抛，续跑不丢已生成镜头
+          const partial = (e as Error & { partial?: string }).partial ?? "";
+          if (partial) mediaState = await recordReplyMedia(item, mediaState, partial);
+          throw e;
+        }
+        // 首轮回填立即逐镜头落账（检查点），再进补发
+        mediaState = await recordReplyMedia(item, mediaState, reply);
+      }
       // 阶段4 流式规则：默认只提示，拦截需用户在设置开启
       const stream = await invoke<{ action: string; note: string }>(
         "agentos_gov_stream_check", { text: reply }).catch(() => null);
@@ -11254,9 +11381,12 @@ async function dispatchWithFailover(
       // 媒体上限；整节点重试只会再得 4 张）。数量不足时同账号点名缺失
       // 镜头逐批补发、聚合全部回复媒体，直到达标或连续两批无新增；
       // 仍不足由下方数量门判失败并命名缺失镜头，不冒充完成。
-      if (item.mediaKind && (item.expectedMediaCount ?? 0) > 0) {
+      if (!recoveredReply && item.mediaKind
+          && (item.expectedMediaCount ?? 0) > 0) {
         const expected = item.expectedMediaCount ?? 0;
-        let urls = extractMediaUrls(reply, item.mediaKind);
+        // 已落账引用计入进度：续跑只补缺失，不从零累计
+        let urls = [...new Set([...mediaStateRefs(mediaState),
+          ...extractMediaUrls(reply, item.mediaKind)])];
         let noGain = 0;
         // 每批只补 2 个镜头（图 4 张/视频 1 段）：v6 实测每批仍一次要
         // 全部缺失 7 镜头×2=14 张，与首轮同病，账号单轮上限下回填 1 张
@@ -11265,7 +11395,12 @@ async function dispatchWithFailover(
         const maxRounds = Math.min(20, expected + 4);
         for (let round = 0; urls.length < expected && round < maxRounds
             && noGain < 3; round++) {
-          const missAll = missingShots(item, urls.length);
+          // 派发本批前查逐镜头状态（幂等键落账为据）：只点名未完成
+          // 镜头；状态不可用时回退按数量推定缺失（既有行为）。
+          const missAll = mediaState
+            ? { shots: mediaState.missingShots,
+                splice: item.mediaKind === "video" && !mediaState.spliceDone }
+            : missingShots(item, urls.length);
           const miss = { shots: missAll.shots.slice(0, batchShots),
             splice: missAll.splice && missAll.shots.length <= batchShots };
           const missText = miss.shots.length
@@ -11287,9 +11422,18 @@ async function dispatchWithFailover(
               + "不要一次生成全部缺失镜头。原任务（节选）：\n"
               + prompt.slice(0, 2000),
             attachments: undefined });
-          const fill = await waitReply(pid, uuid, fillSince, runSecs, idleSecs);
+          let fill: string;
+          try {
+            fill = await waitReply(pid, uuid, fillSince, runSecs, idleSecs);
+          } catch (e) {
+            const partial = (e as Error & { partial?: string }).partial ?? "";
+            if (partial) mediaState = await recordReplyMedia(item, mediaState, partial);
+            throw e;
+          }
+          // 本批回填立即落账，下一批/重试据此跳过已完成镜头
+          mediaState = await recordReplyMedia(item, mediaState, fill);
           const before = urls.length;
-          urls = [...new Set([...urls,
+          urls = [...new Set([...urls, ...mediaStateRefs(mediaState),
             ...extractMediaUrls(fill, item.mediaKind)])];
           reply = `${reply}\n【补发第 ${round + 1} 批】\n${fill}`;
           noGain = urls.length > before ? 0 : noGain + 1;
@@ -11344,7 +11488,7 @@ async function dispatchWithFailover(
           return;
         }
       }
-      if (acc) await invoke("agentos_pool_report", { id: acc.id, ok: true, note: "" }).catch(() => {});
+      if (acc && !recoveredReply) await invoke("agentos_pool_report", { id: acc.id, ok: true, note: "" }).catch(() => {});
       // 第九轮 PII 中间件：输出段处理（落库前脱敏，block 命中走故障转移）
       reply = (await invoke<{ output: string }>("agentos_pii_apply",
         { goalId: selected, stage: "output", text: reply })).output;
@@ -11435,11 +11579,53 @@ async function dispatchWithFailover(
           return;
         }
       }
+      // 结构化输出校验（研究条目3）：带货/研究报告关键节点产物按
+      // 现有格式轻量校验（必填段落、JSON 块可解析、镜头/时长数字
+      // 可提取、待确认清单）；失败把具体错误回喂同一账号重试至多
+      // 2 次（每次计步数+预算账本），仍失败命名 structured_invalid
+      // 判失败，不让结构不合法的产物进下游冒充完成。未确认参数
+      // optional，校验不逼编数（见 structured.ts）。
+      let structured = validateStructuredOutput(item, reply);
+      let structuredRetries = 0;
+      while (structured && !structured.ok && !recoveredReply
+          && structuredRetries < STRUCTURED_MAX_RETRIES) {
+        if (!(await stepTick())) return;
+        structuredRetries++;
+        message = `节点「${item.title}」结构化校验未过（${structured.errors.join("；")}），`
+          + `同账号带错误回喂重试 ${structuredRetries}/${STRUCTURED_MAX_RETRIES}…`;
+        const fbPrompt = structuredFeedbackPrompt(
+          item.title, structured.errors, reply);
+        const fbSince = Date.now();
+        await invoke("send_direct_message",
+          { providerId: pid, uuid, content: fbPrompt, attachments: undefined });
+        reply = await waitReply(pid, uuid, fbSince, runSecs, idleSecs);
+        reply = (await invoke<{ output: string }>("agentos_pii_apply",
+          { goalId: selected, stage: "output", text: reply })).output;
+        await invoke("agentos_token_budget_record",
+          { goalId: selected, nodeId: item.nodeId, prompt: fbPrompt, reply,
+            cacheHit: false }).catch(() => {});
+        structured = validateStructuredOutput(item, reply);
+      }
+      if (structured && !structured.ok) {
+        throw new Error(
+          `structured_invalid:节点「${item.title}」结构化校验失败`
+          + `（已同账号回喂重试 ${structuredRetries} 次仍不合法）：`
+          + `${structured.errors.join("；")}。节点判失败，`
+          + "不得以结构不合法的产物冒充完成。");
+      }
+      if (structuredRetries > 0) {
+        message = `节点「${item.title}」结构化校验回喂重试 ${structuredRetries} 次后通过`;
+      }
       // 真实媒体节点：回复必须含图片/视频链接或附件，否则明确失败，
       // 节点不得以纯文字假装完成（Build #17 关键帧/图生视频问题）
       let mediaUrls: string[] = [];
       if (item.mediaKind) {
-        mediaUrls = extractMediaUrls(reply, item.mediaKind);
+        // 返工/校验重发可能替换 reply：先把其中新媒体落账，再按
+        // 「已落账 ∪ 本轮回复」计数，续跑媒体不因 reply 替换丢失。
+        if (!mediaState) mediaState = await fetchMediaShotState(item);
+        mediaState = await recordReplyMedia(item, mediaState, reply);
+        mediaUrls = [...new Set([...mediaStateRefs(mediaState),
+          ...extractMediaUrls(reply, item.mediaKind)])];
         if (!mediaUrls.length) {
           throw new Error(
             `media_missing:节点「${item.title}」未生成真实${item.mediaKind === "image" ? "图片" : "视频"}：` +
@@ -11456,10 +11642,16 @@ async function dispatchWithFailover(
             `media_incomplete:节点「${item.title}」媒体数量不足：期望至少 ${expected} 个` +
             `${item.mediaKind === "image" ? "候选图（每镜头2张）" : "视频（每镜头一段+1条拼接成片）"}` +
             `${item.shotCount ? `，分镜共 ${item.shotCount} 镜头` : ""}，实际只回填 ${got} 个`
-            + `${missingShots(item, got).shots.length
-              ? `，缺失镜头 ${missingShots(item, got).shots.join("、")}` : ""}`
-            + `${missingShots(item, got).splice ? "与拼接成片" : ""}。` +
-            `节点判失败，可重试/换账号重跑补齐，不得以部分产出冒充完成。`);
+            + `${(mediaState?.missingShots.length
+                ? mediaState.missingShots : missingShots(item, got).shots).length
+              ? `，缺失镜头 ${(mediaState?.missingShots.length
+                  ? mediaState.missingShots
+                  : missingShots(item, got).shots).join("、")}` : ""}`
+            + `${mediaState
+                ? (item.mediaKind === "video" && !mediaState.spliceDone
+                    ? "与拼接成片" : "")
+                : (missingShots(item, got).splice ? "与拼接成片" : "")}。` +
+            `已回填镜头已逐镜头落账，节点判失败，可重试/换账号续跑只补缺失镜头，不得以部分产出冒充完成。`);
         }
       }
       const passed = item.kind !== "verify" || /通过|pass/i.test(reply);
@@ -11479,7 +11671,10 @@ async function dispatchWithFailover(
       // 预算按已派发节点计 1 次调用（估算），不再恒为 0
       await invoke("agentos_complete_node",
         { nodeId: item.nodeId, output: finalOutput, cost: 1, passed });
-      recordTrace(passed ? "done" : "failed", finalOutput, "", failures.length);
+      recordTrace(passed ? "done" : "failed", finalOutput,
+        structuredRetries > 0
+          ? `结构化校验回喂重试 ${structuredRetries} 次后通过` : "",
+        failures.length + structuredRetries);
       return;
     } catch (e) {
       const msg = String(e);

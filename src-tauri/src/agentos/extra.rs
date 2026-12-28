@@ -438,6 +438,10 @@ pub struct DispatchItem {
   /// （Build #25 关键帧 4/16、镜头7/8未生成却画布100%）。
   pub expected_media_count: usize,
   pub shot_count: usize,
+  /// 目标模板 key 与当前版本：媒体逐镜头幂等键的组成部分
+  /// （目标+节点+镜头+模板版本），模板升版后旧镜头状态不再复用。
+  pub template_key: String,
+  pub template_version: i64,
 }
 
 /// 从分镜/剧本产出推断镜头数：取「镜头N/第N镜」最大值或「N镜/N个镜头」。
@@ -504,6 +508,188 @@ pub fn media_kind_for(template: &str, kind: &str, title: &str) -> &'static str {
     _ if template == "commerce_video" && title.contains("图生视频") => "video",
     _ => "",
   }
+}
+
+// ---------- 媒体逐镜头状态 + 幂等键（确定性流水线续跑） ----------
+// 带货出图/视频逐批补发时，每镜头完成即落账（镜头号→已回填媒体引用/
+// 候选数/完成标记），中断、失败重试、换账号续跑先做 recovery pass：
+// 已完成镜头跳过、只补缺失，不再重复生成浪费预算。复用既有
+// idempotency_keys 表逐镜头一行，不新建存储：scope=media-shot:目标:节点，
+// 幂等键由 round9::idempotency_key 确定性派生，动作串含模板 key+版本+
+// 媒体类型+镜头号（镜头 0=视频拼接成片）；模板升版后键变化，旧状态
+// 不再命中、按新模板重跑。result_text 存 JSON {shot,refs,done,updatedAtMs}。
+// 完成判定：图每镜头 ≥2 候选、视频每镜头 ≥1 段、拼接 ≥1 条；
+// 数量门（expected_media_count）仍由前端在节点完成前把关，不因落账放宽。
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaShotEntry {
+  pub shot: usize,
+  pub refs: Vec<String>,
+  pub candidate_count: usize,
+  pub done: bool,
+  /// 该镜头幂等键（目标+节点+镜头+模板版本确定性派生）。
+  pub key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaShotState {
+  pub shots: Vec<MediaShotEntry>,
+  pub done_shots: Vec<usize>,
+  pub missing_shots: Vec<usize>,
+  pub splice_done: bool,
+  pub total_refs: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaShotRecord {
+  pub shot: usize,
+  pub refs: Vec<String>,
+}
+
+fn media_shot_scope(goal_id: &str, node_id: &str) -> String {
+  format!("media-shot:{goal_id}:{node_id}")
+}
+
+pub fn media_shot_key(goal_id: &str, node_id: &str, template_key: &str,
+                      template_version: i64, media_kind: &str,
+                      shot: usize) -> String {
+  super::round9::idempotency_key(
+    &media_shot_scope(goal_id, node_id),
+    &format!("tpl={template_key}@{template_version};kind={media_kind};shot={shot}"))
+}
+
+fn media_shot_quota(media_kind: &str) -> usize {
+  if media_kind == "image" { 2 } else { 1 }
+}
+
+fn validate_media_shot_args(goal_id: &str, node_id: &str,
+                            media_kind: &str, shot_count: usize)
+  -> Result<(), String> {
+  if goal_id.trim().is_empty() || node_id.trim().is_empty() {
+    return Err("媒体镜头状态需要目标与节点 id".into());
+  }
+  if !matches!(media_kind, "image" | "video") {
+    return Err(format!("mediaKind 只能是 image/video，收到 {media_kind}"));
+  }
+  if shot_count == 0 || shot_count > 30 {
+    return Err(format!("shotCount 需在 1..=30，收到 {shot_count}"));
+  }
+  Ok(())
+}
+
+/// recovery pass：读逐镜头状态。只认当前模板版本幂等键命中的行；
+/// 未落账镜头计入 missing_shots，续跑只补这些。
+pub fn media_shots_state_in_store(
+  s: &Store, goal_id: &str, node_id: &str, template_key: &str,
+  template_version: i64, media_kind: &str, shot_count: usize,
+) -> Result<MediaShotState, String> {
+  validate_media_shot_args(goal_id, node_id, media_kind, shot_count)?;
+  let quota = media_shot_quota(media_kind);
+  let mut shots = Vec::new();
+  let mut done_shots = Vec::new();
+  let mut missing_shots = Vec::new();
+  let mut total_refs = 0usize;
+  let mut splice_done = false;
+  // 视频多查镜头 0（拼接成片）；图无拼接。
+  let first = if media_kind == "video" { 0 } else { 1 };
+  for shot in first..=shot_count {
+    let key = media_shot_key(goal_id, node_id, template_key,
+                             template_version, media_kind, shot);
+    let refs: Vec<String> = s.conn.query_row(
+      "SELECT result_text FROM idempotency_keys WHERE key=?1",
+      params![key], |r| r.get::<_, String>(0)).ok()
+      .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+      .and_then(|v| v["refs"].as_array().map(|a| a.iter()
+        .filter_map(|x| x.as_str().map(|x| x.to_string())).collect()))
+      .unwrap_or_default();
+    let done = refs.len() >= quota;
+    total_refs += refs.len();
+    if shot == 0 {
+      splice_done = done;
+    } else if done {
+      done_shots.push(shot);
+    } else {
+      missing_shots.push(shot);
+    }
+    if !refs.is_empty() || shot == 0 {
+      shots.push(MediaShotEntry {
+        shot, candidate_count: refs.len(), refs, done, key,
+      });
+    }
+  }
+  Ok(MediaShotState { shots, done_shots, missing_shots, splice_done,
+                      total_refs })
+}
+
+/// 落账一批镜头产物：按幂等键 upsert 合并引用（去重、只增不减，
+/// 已完成镜头不会被后续重复派发覆盖或降级），返回合并后全状态。
+pub fn media_shots_record_in_store(
+  s: &Store, goal_id: &str, node_id: &str, template_key: &str,
+  template_version: i64, media_kind: &str, shot_count: usize,
+  records: &[MediaShotRecord],
+) -> Result<MediaShotState, String> {
+  validate_media_shot_args(goal_id, node_id, media_kind, shot_count)?;
+  let quota = media_shot_quota(media_kind);
+  for rec in records {
+    if rec.shot > shot_count || (rec.shot == 0 && media_kind != "video") {
+      return Err(format!("镜头号 {} 超出范围（共 {shot_count} 镜头）", rec.shot));
+    }
+    if rec.refs.len() > 16 {
+      return Err(format!("镜头 {} 单次落账引用过多（{}）", rec.shot, rec.refs.len()));
+    }
+    let key = media_shot_key(goal_id, node_id, template_key,
+                             template_version, media_kind, rec.shot);
+    let mut refs: Vec<String> = s.conn.query_row(
+      "SELECT result_text FROM idempotency_keys WHERE key=?1",
+      params![key], |r| r.get::<_, String>(0)).ok()
+      .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+      .and_then(|v| v["refs"].as_array().map(|a| a.iter()
+        .filter_map(|x| x.as_str().map(|x| x.to_string())).collect()))
+      .unwrap_or_default();
+    for r in &rec.refs {
+      let r = r.trim();
+      if r.is_empty() || r.len() > 2048 { continue; }
+      if !refs.iter().any(|x| x == r) && refs.len() < 8 {
+        refs.push(r.to_string());
+      }
+    }
+    if refs.is_empty() { continue; }
+    let payload = serde_json::json!({
+      "shot": rec.shot, "refs": refs, "done": refs.len() >= quota,
+      "updatedAtMs": now_ms(),
+    }).to_string();
+    s.conn.execute(
+      "INSERT INTO idempotency_keys VALUES(?1,?2,?3,?4) \
+       ON CONFLICT(key) DO UPDATE SET result_text=?3",
+      params![key, media_shot_scope(goal_id, node_id), payload, now_ms()],
+    ).map_err(|e| e.to_string())?;
+  }
+  media_shots_state_in_store(s, goal_id, node_id, template_key,
+                             template_version, media_kind, shot_count)
+}
+
+#[tauri::command]
+pub fn agentos_media_shots_get(
+  app: AppHandle, goal_id: String, node_id: String, template_key: String,
+  template_version: i64, media_kind: String, shot_count: usize,
+) -> Result<MediaShotState, String> {
+  with_store(&app, |s| media_shots_state_in_store(
+    s, &goal_id, &node_id, &template_key, template_version,
+    &media_kind, shot_count))
+}
+
+#[tauri::command]
+pub fn agentos_media_shots_record(
+  app: AppHandle, goal_id: String, node_id: String, template_key: String,
+  template_version: i64, media_kind: String, shot_count: usize,
+  records: Vec<MediaShotRecord>,
+) -> Result<MediaShotState, String> {
+  with_store(&app, |s| media_shots_record_in_store(
+    s, &goal_id, &node_id, &template_key, template_version,
+    &media_kind, shot_count, &records))
 }
 
 /// advance + 组装派发 prompt（上游 output + 知识库引用）。
@@ -666,9 +852,14 @@ pub async fn agentos_dispatch_plan(
     let range_count = vars_for_range.get("shot_range")
       .map(|v| shot_range_count(v)).unwrap_or(0);
     let expected_count = expected_media_count(media_kind, shot_count, range_count);
+    let template_version = with_store(&app, |s| {
+      Ok(super::patterns::template_version(s, &goal_template))
+    }).unwrap_or(0);
     items.push(DispatchItem {
       expected_media_count: expected_count,
       shot_count,
+      template_key: goal_template.clone(),
+      template_version,
       media_kind: media_kind.to_string(),
       node_id: node.id,
       title: node.title,
@@ -1166,6 +1357,57 @@ mod tests {
     assert_eq!(expected_media_count("video", 8, 0), 9);
     assert_eq!(expected_media_count("video", 8, 6), 7);
     assert_eq!(expected_media_count("", 8, 0), 0);
+  }
+
+  #[test]
+  fn media_shots_idempotent_resume_state() {
+    let dir = std::env::temp_dir()
+      .join(format!("agentos-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = Store::open(&dir.join("agentos.db")).unwrap();
+    let rec = |shot: usize, refs: &[&str]| MediaShotRecord {
+      shot, refs: refs.iter().map(|r| r.to_string()).collect(),
+    };
+    // 首轮只回镜头 1 两候选 + 镜头 2 一候选（部分完成不算完成）
+    let st = media_shots_record_in_store(&s, "g1", "n1", "commerce_video",
+      6, "image", 4, &[rec(1, &["cache:a.png", "cache:b.png"]),
+                        rec(2, &["cache:c.png"])]).unwrap();
+    assert_eq!(st.done_shots, vec![1]);
+    assert_eq!(st.missing_shots, vec![2, 3, 4]);
+    assert_eq!(st.total_refs, 3);
+    // recovery pass：同键读回，重复落账同引用不重复计数（幂等）
+    let st = media_shots_record_in_store(&s, "g1", "n1", "commerce_video",
+      6, "image", 4, &[rec(1, &["cache:a.png", "cache:b.png"]),
+                        rec(2, &["cache:d.png"])]).unwrap();
+    assert_eq!(st.done_shots, vec![1, 2]);
+    assert_eq!(st.total_refs, 4);
+    assert_eq!(st.shots.iter().find(|x| x.shot == 1).unwrap()
+      .candidate_count, 2);
+    // 模板升版键变化：旧状态不命中，全部镜头待补
+    let st = media_shots_state_in_store(&s, "g1", "n1", "commerce_video",
+      7, "image", 4).unwrap();
+    assert_eq!(st.missing_shots, vec![1, 2, 3, 4]);
+    assert_eq!(st.total_refs, 0);
+    // 幂等键确定性：同参同键，镜头/版本不同键不同
+    assert_eq!(media_shot_key("g1", "n1", "commerce_video", 6, "image", 1),
+               media_shot_key("g1", "n1", "commerce_video", 6, "image", 1));
+    assert_ne!(media_shot_key("g1", "n1", "commerce_video", 6, "image", 1),
+               media_shot_key("g1", "n1", "commerce_video", 6, "image", 2));
+    // 视频：镜头 0=拼接成片，单独跟踪
+    let st = media_shots_record_in_store(&s, "g1", "n2", "commerce_video",
+      6, "video", 2, &[rec(1, &["cache:1.mp4"]), rec(2, &["cache:2.mp4"])]).unwrap();
+    assert_eq!(st.done_shots, vec![1, 2]);
+    assert!(!st.splice_done);
+    let st = media_shots_record_in_store(&s, "g1", "n2", "commerce_video",
+      6, "video", 2, &[rec(0, &["cache:full.mp4"])]).unwrap();
+    assert!(st.splice_done);
+    assert_eq!(st.total_refs, 3);
+    // 越界镜头/图拼接明确报错，不静默落账
+    assert!(media_shots_record_in_store(&s, "g1", "n1", "commerce_video",
+      6, "image", 4, &[rec(5, &["cache:x.png"])]).is_err());
+    assert!(media_shots_record_in_store(&s, "g1", "n1", "commerce_video",
+      6, "image", 4, &[rec(0, &["cache:x.png"])]).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

@@ -4698,6 +4698,8 @@ pub fn run() {
       agentos::extra::agentos_kb_import_url,
       agentos::extra::agentos_kb_list,
       agentos::extra::agentos_dispatch_plan,
+      agentos::extra::agentos_media_shots_get,
+      agentos::extra::agentos_media_shots_record,
       agentos::extra::agentos_webhook_config,
       agentos::extra::agentos_webhook_start,
       agentos::extra::agentos_webhook_stop,

@@ -40,7 +40,7 @@ export function classifyFailure(raw: string): FailureClass {
       ? "confirm"
     : /ineligible|不符合资格|无资格|needs_auth|登录已失效|未指派账号|账号池为空/i
         .test(msg) ? "deterministic"
-    : /media_incomplete|media_missing|数量不足|未生成真实|JSON|不合法|未通过校验|未通过决策|Rubric|Verifier|Grounding|classify|注入防护|information-flow|PII/i
+    : /media_incomplete|media_missing|structured_invalid|结构化校验|数量不足|未生成真实|JSON|不合法|未通过校验|未通过决策|Rubric|Verifier|Grounding|classify|注入防护|information-flow|PII/i
         .test(msg) ? "semantic"
     : /run_timeout|idle_timeout|超时|timeout|network|网络|连接|429|rate.?limit|限流|503|502|temporarily/i
         .test(msg) ? "transient"

@@ -214,6 +214,8 @@
     "allow-agentos-kb-import-url",
     "allow-agentos-kb-list",
     "allow-agentos-dispatch-plan",
+    "allow-agentos-media-shots-get",
+    "allow-agentos-media-shots-record",
     "allow-agentos-webhook-config",
     "allow-agentos-webhook-start",
     "allow-agentos-webhook-stop",

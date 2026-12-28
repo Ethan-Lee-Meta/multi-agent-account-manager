@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "eval:templates": "node scripts/eval-templates.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

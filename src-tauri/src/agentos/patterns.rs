@@ -409,6 +409,14 @@ pub fn validate_stages(stages: &[PatternStage]) -> Result<(), String> {
   Ok(())
 }
 
+/// 模板当前版本（媒体逐镜头幂等键用）；模板不存在返回 0。
+pub fn template_version(s: &Store, key: &str) -> i64 {
+  if ensure_tables(s).is_err() { return 0; }
+  s.conn.query_row(
+    "SELECT version FROM pattern_templates WHERE key=?1", params![key],
+    |r| r.get::<_, i64>(0)).unwrap_or(0)
+}
+
 fn load_template(s: &Store, key: &str) -> Result<PatternTemplate, String> {
   ensure_tables(s)?;
   s.conn.query_row(
