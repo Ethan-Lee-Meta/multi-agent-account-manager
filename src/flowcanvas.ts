@@ -468,9 +468,23 @@ async function retryStage(stageKey: string, switchAccount: boolean): Promise<voi
   if (!failed.length) { error = "该步没有失败节点"; paint(); return; }
   if (switchAccount) {
     const cur = account();
-    const online = accounts.filter((a) => a.authState === "authenticated");
+    // 已知协议派发 Ineligible 的账号不进换账号候选（模板 v5 重跑切回
+    // 小豆失败根因）；标记来自账号池 note，手动开关可清除。
+    const pool = await invoke<{ providerId: string; accountUuid: string;
+      note: string }[]>("agentos_pool_list").catch(() => []);
+    const bad = new Set(pool
+      .filter((a) => /ineligible/i.test(a.note ?? "")
+        || (a.note ?? "").includes("不符合资格"))
+      .map((a) => `${a.providerId}|${a.accountUuid}`));
+    const online = accounts.filter((a) => a.authState === "authenticated"
+      && !bad.has(`${a.providerId}|${a.uuid}`));
     const next = online.find((a) => a.uuid !== cur?.uuid);
-    if (!next) { error = "没有其他在线账号可换，先登录另一个账号再试"; paint(); return; }
+    if (!next) {
+      error = bad.size
+        ? "没有其他可用在线账号可换（已知不符合资格的账号已排除），先登录另一个账号再试"
+        : "没有其他在线账号可换，先登录另一个账号再试";
+      paint(); return;
+    }
     accountKey = `${next.providerId}|${next.uuid}`;
     notice = `已换到 ${next.providerId} 账号重试。`;
   }

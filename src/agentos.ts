@@ -10812,6 +10812,44 @@ type SnapMsg = { role: string; content: string; status: string; createdAtMs: num
   media?: { kind: string; url: string; localPath?: string | null }[] };
 type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messages: SnapMsg[] }[] };
 
+
+// 协议派发资格失败标记（后端 pool_report 长冷却+note 标记）：自动换账号与
+// 默认派发候选排除，不再切回已知 Ineligible 的账号（如小豆协议派发）；
+// 用户在账号池手动开关可清除标记。网页模式不受影响。
+function isIneligibleNote(note: string): boolean {
+  return /ineligible/i.test(note) || note.includes("不符合资格")
+    || note.includes("无资格");
+}
+
+// 从回复提取媒体引用（链接/cache:/data:，按类型扩展名过滤，去重）。
+function extractMediaUrls(reply: string, kind: string): string[] {
+  const all = [
+    ...(reply.match(/https?:\/\/[^\s"'<>）)]+/g) ?? []),
+    ...(reply.match(/cache:[A-Za-z0-9._-]+/g) ?? []),
+    ...(reply.match(/data:(?:image|video)\/[^\s"'<>）)]+/g) ?? []),
+  ];
+  const ext = kind === "image"
+    ? /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i
+    : /\.(mp4|mov|webm|m3u8)(\?|$)/i;
+  const urls = all.filter((u) => ext.test(u));
+  const picked = urls.length ? urls
+    : reply.includes("【媒体附件】") ? all : [];
+  return [...new Set(picked)];
+}
+
+// 按已回填数量推定缺失镜头（媒体按镜头顺序生成为前提，补发时点名）：
+// 图每镜头 2 候选、视频每镜头 1 段+1 拼接。返回缺失镜头号与是否缺拼接。
+function missingShots(item: DispatchItem, got: number):
+  { shots: number[]; splice: boolean } {
+  const total = item.shotCount ?? 0;
+  if (!total) return { shots: [], splice: false };
+  const per = item.mediaKind === "image" ? 2 : 1;
+  const covered = Math.min(total, Math.floor(got / per));
+  const shots = Array.from({ length: total - covered },
+    (_, i) => covered + i + 1);
+  return { shots, splice: item.mediaKind === "video" && got <= total };
+}
+
 async function waitReply(providerId: string, uuid: string, sinceMs: number,
   timeoutSecs = 360, idleSecs = 0): Promise<string> {
   // 轮询快照，等该账号出现新的 assistant 完成消息（流式自动回填）。
@@ -11117,17 +11155,29 @@ async function dispatchWithFailover(
       const i = order.indexOf(`${a.providerId}:${a.accountUuid}`);
       return i >= 0 ? i : order.length + 1;
     };
+    const ineligible = fresh.filter((a) => isIneligibleNote(a.note ?? ""));
     const candidates = fresh
-      .filter((a) => a.enabled && a.cooldownUntilMs <= Date.now() && !tried.has(a.id))
+      .filter((a) => a.enabled && a.cooldownUntilMs <= Date.now() && !tried.has(a.id)
+        && !isIneligibleNote(a.note ?? ""))
       .sort((a, b) => rank(a) - rank(b)
         || (a as unknown as { lastOkMs: number }).lastOkMs
           - (b as unknown as { lastOkMs: number }).lastOkMs);
     const acc = candidates[0];
-    // ModelRouter 档位账号优先（首试），失败后仍走账号池故障转移
-    const pid = (attempt === 0 && routed?.providerId)
+    // ModelRouter 档位账号优先（首试），但已知 Ineligible 的不派发
+    const routedBad = routed?.accountUuid
+      ? ineligible.some((a) => a.providerId === routed.providerId
+          && a.accountUuid === routed.accountUuid) : false;
+    const pid = (attempt === 0 && !routedBad && routed?.providerId)
       || acc?.providerId || item.providerId || fallbackProvider;
-    const uuid = (attempt === 0 && routed?.accountUuid)
+    const uuid = (attempt === 0 && !routedBad && routed?.accountUuid)
       || acc?.accountUuid || item.accountUuid || fallbackUuid;
+    // 无池候选且落点账号已知 Ineligible：明确失败，不切回重蹈覆辙
+    if (!acc && ineligible.some((a) => a.providerId === pid
+        && a.accountUuid === uuid)) {
+      failures.push(`账号 ${pid} 协议派发已知不符合资格（Ineligible），已排除出派发候选；`
+        + "请换其他账号，或在账号池手动开关该账号清除标记后重试（网页模式不受影响）");
+      break;
+    }
     if (!pid || !uuid) {
       failures.push("未指派账号且账号池为空：请填派发 providerId+uuid 或把账号加入账号池后重跑");
       break;
@@ -11173,6 +11223,43 @@ async function dispatchWithFailover(
         "agentos_gov_stream_check", { text: reply }).catch(() => null);
       if (stream?.action === "block") throw new Error(stream.note);
       if (stream?.action === "warn") message = `节点「${item.title}」${stream.note}`;
+      // 媒体逐批补发（模板 v5 重跑根因：单轮回复只回 4/16，账号单回复
+      // 媒体上限；整节点重试只会再得 4 张）。数量不足时同账号点名缺失
+      // 镜头逐批补发、聚合全部回复媒体，直到达标或连续两批无新增；
+      // 仍不足由下方数量门判失败并命名缺失镜头，不冒充完成。
+      if (item.mediaKind && (item.expectedMediaCount ?? 0) > 0) {
+        const expected = item.expectedMediaCount ?? 0;
+        let urls = extractMediaUrls(reply, item.mediaKind);
+        let noGain = 0;
+        const maxRounds = Math.min(12, (item.shotCount ?? 4) + 2);
+        for (let round = 0; urls.length < expected && round < maxRounds
+            && noGain < 2; round++) {
+          const miss = missingShots(item, urls.length);
+          const missText = miss.shots.length
+            ? `镜头 ${miss.shots.join("、")}` : "剩余媒体";
+          if (!(await stepTick())) return;
+          message = `节点「${item.title}」媒体 ${urls.length}/${expected}，`
+            + `同账号补发${missText}（第 ${round + 1} 批）…`;
+          const fillSince = Date.now();
+          await invoke("send_direct_message", { providerId: pid, uuid,
+            content: `上一轮只生成了 ${urls.length}/${expected} 个`
+              + `${item.mediaKind === "image" ? "候选图" : "视频"}，还缺${missText}`
+              + `${miss.splice ? "与 1 条按顺序拼接的完整成片" : ""}。`
+              + `请只生成缺失的${missText}`
+              + `${item.mediaKind === "image" ? "（每镜头 2 张候选）" : "（每镜头 1 段）"}`
+              + `${miss.splice ? "，并另给 1 条拼接成片" : ""}，`
+              + "逐个标注镜头号，不要重复已生成的镜头；其余要求（@Product 设定、"
+              + "部件颜色、字幕、时长）与上一轮任务一致。原任务：\n"
+              + prompt.slice(0, 6000),
+            attachments: undefined });
+          const fill = await waitReply(pid, uuid, fillSince, runSecs, idleSecs);
+          const before = urls.length;
+          urls = [...new Set([...urls,
+            ...extractMediaUrls(fill, item.mediaKind)])];
+          reply = `${reply}\n【补发第 ${round + 1} 批】\n${fill}`;
+          noGain = urls.length > before ? 0 : noGain + 1;
+        }
+      }
       const guardRequired = (document.getElementById("agentos-guard-required") as HTMLInputElement)?.value.trim() ?? "";
       const guardMin = Number((document.getElementById("agentos-guard-minlen") as HTMLInputElement)?.value ?? 0);
       const guardJson = (document.getElementById("agentos-guard-json") as HTMLInputElement)?.checked ?? false;
@@ -11317,18 +11404,7 @@ async function dispatchWithFailover(
       // 节点不得以纯文字假装完成（Build #17 关键帧/图生视频问题）
       let mediaUrls: string[] = [];
       if (item.mediaKind) {
-        const allUrls = [
-          ...(reply.match(/https?:\/\/[^\s"'<>）)]+/g) ?? []),
-          ...(reply.match(/cache:[A-Za-z0-9._-]+/g) ?? []),
-          ...(reply.match(/data:(?:image|video)\/[^\s"'<>）)]+/g) ?? []),
-        ];
-        const ext = item.mediaKind === "image"
-          ? /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i
-          : /\.(mp4|mov|webm|m3u8)(\?|$)/i;
-        mediaUrls = allUrls.filter((u) => ext.test(u));
-        if (!mediaUrls.length && reply.includes("【媒体附件】")) {
-          mediaUrls = allUrls; // 附件链接无扩展名时以附件段为准
-        }
+        mediaUrls = extractMediaUrls(reply, item.mediaKind);
         if (!mediaUrls.length) {
           throw new Error(
             `media_missing:节点「${item.title}」未生成真实${item.mediaKind === "image" ? "图片" : "视频"}：` +
@@ -11344,7 +11420,10 @@ async function dispatchWithFailover(
           throw new Error(
             `media_incomplete:节点「${item.title}」媒体数量不足：期望至少 ${expected} 个` +
             `${item.mediaKind === "image" ? "候选图（每镜头2张）" : "视频（每镜头一段+1条拼接成片）"}` +
-            `${item.shotCount ? `，分镜共 ${item.shotCount} 镜头` : ""}，实际只回填 ${got} 个。` +
+            `${item.shotCount ? `，分镜共 ${item.shotCount} 镜头` : ""}，实际只回填 ${got} 个`
+            + `${missingShots(item, got).shots.length
+              ? `，缺失镜头 ${missingShots(item, got).shots.join("、")}` : ""}`
+            + `${missingShots(item, got).splice ? "与拼接成片" : ""}。` +
             `节点判失败，可重试/换账号重跑补齐，不得以部分产出冒充完成。`);
         }
       }

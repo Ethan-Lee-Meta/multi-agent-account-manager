@@ -34,8 +34,18 @@ pub fn pick_account<'a>(
 ) -> Option<&'a PoolAccount> {
   pool
     .iter()
-    .filter(|a| a.enabled && a.cooldown_until_ms <= now && !exclude.contains(&a.id))
+    .filter(|a| a.enabled && a.cooldown_until_ms <= now && !exclude.contains(&a.id)
+      && !is_ineligible_note(&a.note))
     .min_by_key(|a| a.last_ok_ms)
+}
+
+/// 协议派发资格失败（Ineligible user 等）：不是临时故障，短冷却后
+/// 自动换账号又会切回来重蹈覆辙（模板 v5 重跑实测）。标记后长冷却，
+/// 前端候选过滤按 note 标记排除，直到用户在账号池手动开关清除标记；
+/// 只影响协议派发候选，网页模式不受影响，不绕过风控。
+pub fn is_ineligible_note(note: &str) -> bool {
+  let n = note.to_ascii_lowercase();
+  n.contains("ineligible") || note.contains("不符合资格") || note.contains("无资格")
 }
 
 /// 失败冷却分钟数：2^fail 封顶 30。
@@ -129,7 +139,12 @@ pub fn agentos_pool_report(app: AppHandle, id: String, ok: bool, note: String) -
       let fails: i64 = s.conn.query_row(
         "SELECT fail_count FROM account_pool WHERE id=?1", params![id], |r| r.get(0),
       ).unwrap_or(0) + 1;
-      let until = now + cooldown_minutes(fails) * 60_000;
+      // 资格失败长冷却 7 天 + note 标记（前端据此排除候选，手动开关可清除）
+      let until = if is_ineligible_note(&note) {
+        now + 7 * 24 * 60 * 60_000
+      } else {
+        now + cooldown_minutes(fails) * 60_000
+      };
       s.conn.execute(
         "UPDATE account_pool SET fail_count=?1, cooldown_until_ms=?2, last_fail_ms=?3, note=?4 WHERE id=?5",
         params![fails, until, now, note.chars().take(300).collect::<String>(), id],
@@ -971,6 +986,13 @@ mod tests {
     assert_eq!(pick_account(&pool, 1000, &excl).unwrap().id, "a");
     assert_eq!(cooldown_minutes(1), 2);
     assert_eq!(cooldown_minutes(10), 30);
+    // Ineligible 标记账号不进候选（冷却过期也不切回）
+    let mut ineligible = acc("e", true, 0, 0);
+    ineligible.note = "account_error:Ineligible user".into();
+    let pool2 = vec![ineligible, acc("f", true, 0, 100)];
+    assert_eq!(pick_account(&pool2, 1000, &none).unwrap().id, "f");
+    assert!(is_ineligible_note("Ineligible user"));
+    assert!(!is_ineligible_note("media_incomplete"));
   }
 
   #[test]
