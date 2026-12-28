@@ -3331,6 +3331,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
     run_desktop_tool_inner(name, args, settings).await
   }
 
+  #[allow(dead_code)] // 与移动端 stub 对称的入口；当前调用方走 with_caller 版本
   pub async fn execute_desktop_tool(
     name: &str,
     args: &Value,
@@ -3342,7 +3343,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
 
 #[cfg(desktop)]
 pub use desktop_impl::{
-  check_permissions, execute_desktop_tool, execute_desktop_tool_with_caller,
+  check_permissions, execute_desktop_tool_with_caller,
   get_desktop_queue_status, open_permission_settings,
 };
 

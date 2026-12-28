@@ -553,6 +553,9 @@ impl Drop for HotUpdateLockGuard {
   }
 }
 
+// AgentOS fork 已在 lib.rs 命令层禁用前端热更新（远程下发界面代码通道），
+// 此 upstream 实现保留备查/回滚路径，故整体 allow，避免连带 6 条 dead_code。
+#[allow(dead_code)]
 pub async fn apply_frontend_hot_update(
   app: &AppHandle,
 ) -> Result<crate::updater::InstallUpdateOutcome, String> {

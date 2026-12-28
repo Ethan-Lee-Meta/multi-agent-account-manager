@@ -8,7 +8,7 @@
 use super::store::{now_ms, Store};
 use super::with_store;
 use rusqlite::params;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 pub fn ensure_tables(s: &Store) -> Result<(), String> {
   s.conn.execute_batch(

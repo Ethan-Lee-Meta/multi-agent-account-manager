@@ -296,6 +296,7 @@ impl SessionManager {
         continue;
       }
       let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
+      #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
       let mut cookie_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
 
       #[cfg(target_os = "macos")]

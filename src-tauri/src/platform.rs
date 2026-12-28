@@ -3929,6 +3929,7 @@ fn push_validated_imported_cookie(
   }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // 仅 macos cookie 导出路径调用
 pub fn format_exported_cookies_json(specs: &[ImportedCookieSpec], now_secs: i64) -> String {
   let items: Vec<serde_json::Value> = specs
     .iter()
@@ -5010,17 +5011,20 @@ pub async fn delete_desktop_profile(
 }
 
 #[cfg(desktop)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 static CUE_CALLBACK_SERVER_ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 #[cfg(any(desktop, target_os = "android"))]
 static HARK_CALLBACK_SERVER_ONCE: tokio::sync::OnceCell<u16> = tokio::sync::OnceCell::const_new();
 
 #[cfg(desktop)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn cue_callback_port_file(app_data_dir: &Path) -> std::path::PathBuf {
   app_data_dir.join("cue-callback-port")
 }
 
 #[cfg(desktop)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn cue_callback_pid_file(app_data_dir: &Path) -> std::path::PathBuf {
   app_data_dir.join("cue-callback-pid")
 }
@@ -5243,11 +5247,13 @@ fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), Str
 }
 
 #[cfg(all(desktop, not(any(target_os = "macos", windows))))]
+#[allow(dead_code)] // 非 macos/windows 桌面 stub，监听链只在 macos/windows 启用
 fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
   Err("当前桌面环境暂不支持自动回调，请点击「仅打开系统浏览器」后粘贴凭据".to_string())
 }
 
 #[cfg(desktop)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn parse_cue_callback_request_url(req_head: &str) -> Option<String> {
   let first_line = req_head.lines().next()?.trim();
   let mut parts = first_line.split_whitespace();
@@ -5267,6 +5273,7 @@ fn parse_cue_callback_request_url(req_head: &str) -> Option<String> {
 }
 
 #[cfg(desktop)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub async fn ensure_cue_callback_listener<F, Fut>(
   app_data_dir: &Path,
   on_callback: F,

@@ -846,6 +846,8 @@ pub async fn agentos_webhook_start(app: AppHandle) -> Result<String, String> {
       let token = token.clone();
       let db_path = db_path.clone();
       let app_hook = app_hook.clone();
+      #[cfg(test)]
+      let _ = &app_hook; // test 构建不 emit 事件，避免 unused 警告
       tokio::spawn(async move {
         let mut buf = vec![0u8; 65536];
         let n = sock.read(&mut buf).await.unwrap_or(0);

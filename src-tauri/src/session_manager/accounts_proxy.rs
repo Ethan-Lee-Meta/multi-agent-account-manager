@@ -2365,7 +2365,7 @@ impl SessionManager {
       let (wv, created_temp) = match existing_wv {
         Some(wv) => (wv, false),
         None => {
-          let proxy = platform::parse_account_proxy(proxy_raw)?;
+          let _proxy = platform::parse_account_proxy(proxy_raw)?;
           let window = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
           let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
           let build = || tauri::webview::WebviewBuilder::new(
@@ -2378,7 +2378,7 @@ impl SessionManager {
           let (position, size) = Self::initial_hidden_child_rect(&window);
           #[cfg(windows)]
           let temp_wv = platform::create_windows_account_webview(&window, profile_dir, position, size, || {
-            platform::with_windows_account_proxy(build(), proxy.as_ref(), &app.config().identifier)
+            platform::with_windows_account_proxy(build(), _proxy.as_ref(), &app.config().identifier)
           }).await?;
           #[cfg(not(windows))]
           let temp_wv = window

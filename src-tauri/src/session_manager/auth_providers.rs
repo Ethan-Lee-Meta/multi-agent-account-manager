@@ -131,7 +131,7 @@ impl SessionManager {
     if !key.provider_id.is_xiaodou() {
       return;
     }
-    let hosts = vec![
+    let _hosts = vec![
       "doubao.com".to_string(),
       "www.doubao.com".to_string(),
       "api-normal.doubao.com".to_string(),
@@ -142,7 +142,7 @@ impl SessionManager {
       let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) else {
         return;
       };
-      platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts)
+      platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, _hosts)
         .await
         .unwrap_or_default()
     };
@@ -306,6 +306,7 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
   pub(super) async fn ensure_cue_listener(self: &Arc<Self>, app: &AppHandle) -> Result<(), String> {
     let app_data_dir = { self.inner.lock().await.app_data_dir.clone() };
     let mgr = Arc::clone(self);

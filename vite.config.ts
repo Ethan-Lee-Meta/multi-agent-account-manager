@@ -84,6 +84,11 @@ export default defineConfig({
   base: "./",
   clearScreen: false,
   plugins: [hotDistLoaderPlugin()],
+  build: {
+    // Tauri 本地应用无网络传输成本，入口单 chunk（hot loader 按单 entryJs 设计）；
+    // pdfjs 已动态 import 分包。提高阈值避免每次构建刷无意义警告。
+    chunkSizeWarningLimit: 2000,
+  },
   server: {
     port: 1420,
     strictPort: true,

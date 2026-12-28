@@ -1343,7 +1343,7 @@ pub mod desktop_browser_login {
   use serde::{Deserialize, Serialize};
   use serde_json::{json, Value};
   use sha2::{Digest, Sha256};
-  use std::collections::{HashMap, HashSet};
+  use std::collections::HashSet;
   use std::path::{Path, PathBuf};
   use std::time::{Duration, SystemTime, UNIX_EPOCH};
   use tokio_tungstenite::tungstenite::Message;
@@ -2063,6 +2063,8 @@ pub mod desktop_browser_login {
     }
   }
 
+  // 仅 windows/macos 的 cookie 解密路径调用；其它桌面平台保留实现不报 dead_code
+  #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
   fn strip_chrome_domain_hash_prefix<'a>(
     decrypted: &'a [u8],
     host_key: &str,

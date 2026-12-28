@@ -605,6 +605,7 @@ impl Default for LocalGatewayConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // Pro 插件 get_local_gateway_status 的返回类型镜像，开源版不构造
 pub struct LocalGatewayStatus {
   pub supported: bool,
   pub enabled: bool,
@@ -631,6 +632,7 @@ pub struct LocalGatewayStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // Pro 插件 test_local_gateway_pool 的返回类型镜像，开源版不构造
 pub struct LocalGatewayPoolTestResult {
   pub ok: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +732,7 @@ pub struct TranslateTextResult {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // 批量导入账号 API 入参类型，命令层未接线时保留
 pub struct BatchAccountCookieItem {
   #[serde(default)]
   pub alias: Option<String>,
@@ -738,6 +741,7 @@ pub struct BatchAccountCookieItem {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // 批量导入账号 API 结果类型，命令层未接线时保留
 pub struct BatchImportAccountItemResult {
   pub index: usize,
   pub alias: String,
@@ -750,6 +754,7 @@ pub struct BatchImportAccountItemResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // 批量导入账号 API 结果类型，命令层未接线时保留
 pub struct BatchImportAccountsResult {
   pub snapshot: crate::ManagerSnapshot,
   pub total: usize,

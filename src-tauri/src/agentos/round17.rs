@@ -13,7 +13,7 @@ use super::with_store;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 fn setting_json<T: serde::de::DeserializeOwned + Default>(
   s: &Store, key: &str,

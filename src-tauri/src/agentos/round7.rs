@@ -59,6 +59,7 @@ pub fn normalize_timeout_policy(p: &TimeoutPolicy) -> Result<TimeoutPolicy, Stri
 }
 
 /// 双策略判定（纯逻辑）：先 run 硬上限，再 idle 停滞。
+#[cfg(test)]
 pub fn classify_timeout(
   elapsed_secs: i64, idle_secs: i64, policy: &TimeoutPolicy,
 ) -> Option<&'static str> {

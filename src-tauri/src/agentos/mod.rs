@@ -174,7 +174,7 @@ pub fn term_freq(text: &str) -> HashMap<String, f64> {
   let mut map = HashMap::new();
   let lower = text.to_lowercase();
   let mut cur = String::new();
-  let mut flush = |cur: &mut String, map: &mut HashMap<String, f64>| {
+  let flush = |cur: &mut String, map: &mut HashMap<String, f64>| {
     if cur.len() >= 2 {
       *map.entry(cur.clone()).or_insert(0.0) += 1.0;
     }

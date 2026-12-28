@@ -8,8 +8,9 @@
 //! 不复制外部代码；新命令同步 lib.rs/build.rs/capabilities 三处。
 use super::round5::sha256_hex;
 use super::round9::{apply_pii_strategy, approval_gate_create_in_store,
-  approval_gate_decide_in_store,
   approval_gate_sweep_in_store, plan_hash, scan_pii, PII_TYPES};
+#[cfg(test)]
+use super::round9::approval_gate_decide_in_store;
 use super::store::{now_ms, Store};
 use super::with_store;
 use rusqlite::params;

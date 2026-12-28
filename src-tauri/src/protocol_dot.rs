@@ -4158,6 +4158,7 @@ pub async fn send_and_stream_reply_with_meta(
   first
 }
 
+#[allow(dead_code)] // 创作工作台流式入口，当前无调用方，保留 upstream API
 pub async fn send_and_stream_reply_for_studio(
   profile_dir: &Path,
   proxy_url: Option<&Url>,

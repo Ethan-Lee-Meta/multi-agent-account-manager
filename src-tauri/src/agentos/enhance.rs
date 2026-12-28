@@ -26,6 +26,7 @@ pub struct PoolAccount {
 
 /// 纯逻辑选号：跳过禁用/冷却/排除；last_ok 最旧优先（轮询均衡），
 /// 从未成功（0）最优先。
+#[cfg(test)]
 pub fn pick_account<'a>(
   pool: &'a [PoolAccount],
   now: i64,
@@ -850,6 +851,7 @@ pub fn agentos_canvas_snapshot_delete(app: AppHandle, snapshot_id: String) -> Re
 }
 
 /// 分组过滤纯逻辑：config JSON 的 group 字段匹配（空 group = 全部）。
+#[cfg(test)]
 pub fn node_group(config: &str) -> String {
   serde_json::from_str::<serde_json::Value>(config)
     .ok()

@@ -1065,6 +1065,7 @@ impl ImChannelRuntime {
     }
   }
 
+  #[allow(dead_code)] // 群通道推送入口，当前无调用方，保留 upstream API
   pub async fn push_to_bound_group_channels(
     &self,
     configs: &[ImChannelConfig],

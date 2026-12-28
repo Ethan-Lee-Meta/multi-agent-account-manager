@@ -1567,6 +1567,7 @@ pub async fn fetch_subscription_nodes(source: &str) -> Result<Vec<SubscriptionNo
 }
 
 #[cfg(any(desktop, test))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))] // 调用方为 macos 路由解析
 fn is_virtual_tun_iface(name: &str) -> bool {
   let low = name.trim().to_ascii_lowercase();
   if low.is_empty() {

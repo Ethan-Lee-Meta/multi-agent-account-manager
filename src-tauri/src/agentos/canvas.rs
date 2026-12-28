@@ -1015,6 +1015,7 @@ pub fn agentos_canvas_reset_project(app: AppHandle, project_id: String) -> Resul
 }
 
 /// 子画布产物汇总纯逻辑：优先 export 节点产出，否则全部 done 节点产出拼接。
+#[cfg(test)]
 pub fn summarize_subcanvas(nodes: &[CanvasNode]) -> String {
   let exports: Vec<&CanvasNode> = nodes.iter()
     .filter(|n| n.kind == "export" && n.status == "done" && !n.output.trim().is_empty())

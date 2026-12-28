@@ -11,7 +11,7 @@ use super::with_store;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 fn setting_json<T: serde::de::DeserializeOwned + Default>(
   s: &Store, key: &str,
@@ -35,11 +35,6 @@ fn log_decision(s: &Store, tool: &str, action: &str, detail: &str) {
 
 fn count(s: &Store, sql: &str) -> i64 {
   s.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0)
-}
-
-fn split_csv(text: &str) -> Vec<String> {
-  text.split(|c| c == ',' || c == '，')
-    .map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
 }
 
 // ---------- 1. 延迟调度折扣窗（deferred scheduling 形态） ----------

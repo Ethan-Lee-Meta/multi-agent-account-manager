@@ -334,6 +334,7 @@ pub fn normalize_subtopics(subtopics: &[String]) -> Result<Vec<String>, String> 
 /// 研究节点图（纯逻辑）：approval → 子题 task（并行，互不依赖）
 /// → 交叉评审（依赖全部子题）→ 撰写研究报告（依赖评审）
 /// → 验收核对 verify（依赖报告）。
+#[cfg(test)]
 pub fn build_research_nodes(topic: &str, subtopics: &[String]) -> Vec<ResearchNodeSpec> {
   build_research_nodes_advisor(topic, subtopics, false)
 }
