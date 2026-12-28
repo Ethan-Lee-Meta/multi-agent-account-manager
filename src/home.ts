@@ -2,8 +2,8 @@
 // 左侧导航 + 总控/Hub/审批/运行记录/设置子视图；项目/目标/技能模式/知识库
 // 项目/目标/技能/知识库/自动化为 agentos 独立视图，账号→chats（经 agentos-nav 事件通知 main.ts）。
 import { invoke } from "@tauri-apps/api/core";
-import { dispatchGoal } from "./agentos";
-import { renderFlowCanvas } from "./flowcanvas";
+import { budgetNoteFor, dispatchGoal } from "./agentos";
+import { openFlowCanvasGoal, renderFlowCanvas } from "./flowcanvas";
 import { classifyFailure, formatElapsed, isIrreversibleAction } from "./failure";
 
 type HomeGoal = {
@@ -39,7 +39,7 @@ type Snap = {
 type View = "home" | "hub" | "approvals" | "runs" | "settings";
 
 let view: View = "home";
-let homeMode: "canvas" | "list" = "canvas"; // 方案C：首页默认浅色画布，旧总控降列表视图
+let homeMode: "control" | "canvas" | "list" = "control"; // v5 C：首页一句话总控优先，画布为项目内视图，旧总控降列表二级
 let overview: HomeOverview | null = null;
 let accounts: Account[] = [];
 let safety: Safety = { autoApprove: false, autoSwitch: false };
@@ -61,6 +61,14 @@ let planning = false;
 let planningSecs = 0;
 let creating = false;
 let dispatchingGoalId = "";
+// v5 C 一句话总控 + 命令面板状态
+let oneLine = "";
+let oneLineTpl: "auto" | "commerce_video" | "research" = "auto";
+let oneLineBusy = false;
+let cmdOpen = false;
+let cmdQuery = "";
+let cmdIndex = 0;
+let imeComposing = false;
 let pendingPlan: { goal: HomeGoal; nodes: GoalNode[]; approvalNodeId: string; dispatched: boolean; dispatchAccount?: string } | null = null;
 
 // Goal 详情展开
@@ -285,6 +293,7 @@ function accountBarHtml(): string {
       ${pending > 0
         ? `<button class="aos-btn" data-home-nav="view:approvals" type="button">待审批 <span class="home-badge">${pending}</span></button>`
         : `<span class="aos-badge">无待审批</span>`}
+      <button class="aos-btn" id="home-cmd-open" type="button" title="命令面板（Ctrl+K）">命令面板 Ctrl+K</button>
       <button class="aos-btn" id="home-refresh" type="button">刷新</button>
     </div>
   </div>`;
@@ -536,25 +545,214 @@ function settingsHtml(): string {
   </section>`;
 }
 
+
+// ---- v5 C：一句话总控 + 项目卡墙 + 命令面板 ----
+function inferTemplate(text: string): "commerce_video" | "research" {
+  return /带货|商品|卖货|短视频|视频|出图|关键帧|种草|橱窗/.test(text)
+    ? "commerce_video" : "research";
+}
+function oneLineHtml(): string {
+  const acc = selectedAccount();
+  const inferred = oneLineTpl === "auto" && oneLine.trim()
+    ? inferTemplate(oneLine) : null;
+  return `<section class="aos-card home-oneline">
+    <h3>一句话总控</h3>
+    <div class="aos-meta">一句话说目标，选模板（或自动判断）后创建并走既有派发路径；确认门仍会停下等你批准，未知参数标待确认、不编造。</div>
+    <div class="home-oneline-row">
+      <input class="aos-input home-oneline-input" id="home-oneline"
+        placeholder="如：给新款保温杯做一条带货视频 / 研究 2026 年多 Agent 协作框架"
+        value="${esc(oneLine)}" />
+      <select class="aos-select home-oneline-tpl" id="home-oneline-tpl" title="模板">
+        <option value="auto" ${oneLineTpl === "auto" ? "selected" : ""}>自动判断${inferred ? `（${templateLabel(inferred)}）` : ""}</option>
+        <option value="commerce_video" ${oneLineTpl === "commerce_video" ? "selected" : ""}>带货视频 · 5 步</option>
+        <option value="research" ${oneLineTpl === "research" ? "selected" : ""}>研究报告 · 4 步</option>
+      </select>
+      <button class="aos-btn primary" id="home-oneline-go" type="button"
+        ${oneLineBusy || dispatchingGoalId ? "disabled" : ""}>${oneLineBusy ? "创建派发中…" : "创建并派发"}</button>
+    </div>
+    <div class="aos-row">
+      <span class="aos-meta">派发账号：${acc ? `${esc(acc.providerId)} · ${esc(acc.alias || acc.uuid.slice(0, 8))} · ${authLabel(acc.authState)}` : "未选择（先到账号页登录）"} · 预算上限 ${esc(budget)} 次（估算）</span>
+      <button class="aos-btn" data-home-mode="canvas" type="button">模板画廊 / 画布</button>
+      <button class="aos-btn" data-home-nav="view:approvals" type="button">查看待确认${(overview?.pendingApprovals.length ?? 0) ? `（${overview!.pendingApprovals.length}）` : ""}</button>
+      <button class="aos-btn" data-home-nav="tab:chats" type="button">账号</button>
+      <button class="aos-btn" data-home-mode="list" type="button">旧总控列表</button>
+    </div>
+  </section>`;
+}
+
+function projectWallHtml(): string {
+  const goals = [...(overview?.goals ?? [])].sort((a, b) =>
+    Number(isTerminal(a.status)) - Number(isTerminal(b.status))
+    || b.createdAtMs - a.createdAtMs);
+  if (!goals.length) {
+    return `<section class="aos-card"><h3>项目卡墙</h3>
+      <div class="aos-empty">暂无项目。在上方一句话创建，或到画布选模板一键铺开。</div></section>`;
+  }
+  const card = (g: HomeGoal) => {
+    const pending = (overview?.pendingApprovals ?? []).filter((x) => x.goalId === g.id);
+    const running = (overview?.runningNodes ?? []).filter((x) => x.goalId === g.id);
+    const budgetPct = g.budgetLimit > 0
+      ? Math.min(100, Math.round((g.budgetSpent / g.budgetLimit) * 100)) : 0;
+    const recent = running.length ? `正在执行「${running[0].title}」`
+      : pending.length ? `待确认「${pending[0].title}」`
+      : `创建于 ${new Date(g.createdAtMs).toLocaleString()}`;
+    return `<button class="home-project-card" data-home-project="${esc(g.id)}" type="button"
+      title="点击进画布查看此项目">
+      <span class="home-project-head"><strong>${esc(g.title)}</strong>
+        <span class="aos-badge">${esc(statusLabel(g.status))}</span></span>
+      <span class="aos-meta">${esc(templateLabel(g.template))} · 待确认 ${pending.length} · 运行中节点 ${running.length}</span>
+      <span class="aos-meta">最近活动：${esc(recent)}</span>
+      <span class="aos-meta">预算用量 ≈${g.budgetSpent}/${g.budgetLimit} 次（估算，非完成进度）${g.budgetLimit > 0 && g.budgetSpent >= g.budgetLimit && !isTerminal(g.status)
+        ? ` · <span class="home-warn">预算已耗尽，目标未完成（不标 100%），调高预算后进画布续跑</span>`
+        : g.budgetLimit > 0 && g.budgetSpent / g.budgetLimit >= 0.8 && !isTerminal(g.status)
+          ? ` · <span class="home-warn">预算预警：已用 ≥80%</span>` : ""}</span>
+      ${budgetNoteFor(g.id) ? `<span class="aos-meta">${esc(budgetNoteFor(g.id))}</span>` : ""}
+      <span class="home-budget-bar"><i style="width:${budgetPct}%"></i></span>
+    </button>`;
+  };
+  return `<section class="aos-card"><h3>项目卡墙</h3>
+    <div class="aos-meta">点击卡片进画布（项目内视图）；状态/待确认/运行节点为实时总览数据。</div>
+    <div class="home-project-grid">${goals.slice(0, 24).map(card).join("")}</div>
+  </section>`;
+}
+
+type CmdAction = { id: string; label: string; hint: string; keywords: string; run: () => void };
+function goNav(tab: string, panelView?: string): void {
+  window.dispatchEvent(new CustomEvent("agentos-nav",
+    { detail: { tab, panelView, key: panelView } }));
+}
+function focusOneLine(tpl?: typeof oneLineTpl): void {
+  view = "home"; homeMode = "control";
+  if (tpl) oneLineTpl = tpl;
+  goNav("home"); paint();
+  requestAnimationFrame(() =>
+    document.getElementById("home-oneline")?.focus());
+}
+function cmdActions(): CmdAction[] {
+  const pending = overview?.pendingApprovals.length ?? 0;
+  return [
+    { id: "new-commerce", label: "新建带货视频", hint: "一句话总控 · 带货模板",
+      keywords: "带货 视频 商品 commerce", run: () => focusOneLine("commerce_video") },
+    { id: "new-research", label: "新建研究报告", hint: "一句话总控 · 研究模板",
+      keywords: "研究 报告 research", run: () => focusOneLine("research") },
+    { id: "approvals", label: `查看待确认${pending ? `（${pending}）` : ""}`,
+      hint: "审批队列", keywords: "待确认 审批 approval",
+      run: () => { view = "approvals"; goNav("home"); paint(); void refresh(); } },
+    { id: "canvas", label: "进入画布", hint: "项目内视图 · 模板画廊",
+      keywords: "画布 模板 canvas", run: () => { view = "home"; homeMode = "canvas"; goNav("home"); paint(); void refresh(); } },
+    { id: "control", label: "回一句话总控", hint: "首页", keywords: "总控 首页 control",
+      run: () => focusOneLine() },
+    { id: "list", label: "旧总控列表", hint: "二级视图 · 不删功能", keywords: "列表 旧总控 list",
+      run: () => { view = "home"; homeMode = "list"; goNav("home"); paint(); void refresh(); } },
+    { id: "accounts", label: "账号", hint: "登录与账号会话", keywords: "账号 登录 accounts",
+      run: () => goNav("chats") },
+    { id: "projects", label: "项目", hint: "项目页", keywords: "项目 projects",
+      run: () => goNav("agentos", "projects") },
+    { id: "goals", label: "任务 / 目标", hint: "目标页", keywords: "任务 目标 goals",
+      run: () => goNav("agentos", "goals") },
+    { id: "templates", label: "模板 / 技能", hint: "技能页", keywords: "模板 技能 skills",
+      run: () => goNav("agentos", "skills") },
+    { id: "runs", label: "运行记录", hint: "记录页", keywords: "记录 运行 runs",
+      run: () => { view = "runs"; goNav("home"); paint(); void refresh(); } },
+    { id: "settings", label: "设置（安全开关）", hint: "自动批准/自动换账号默认关",
+      keywords: "设置 安全 settings",
+      run: () => { view = "settings"; goNav("home"); paint(); void loadSafety(); } },
+    { id: "refresh", label: "刷新总览", hint: "重新拉取项目/待确认/运行节点",
+      keywords: "刷新 refresh", run: () => { void refresh(); } },
+  ];
+}
+function filteredCmdActions(): CmdAction[] {
+  const q = cmdQuery.trim().toLowerCase();
+  const all = cmdActions();
+  return q ? all.filter((a) =>
+    `${a.label} ${a.hint} ${a.keywords}`.toLowerCase().includes(q)) : all;
+}
+function cmdPaletteHtml(): string {
+  if (!cmdOpen) return "";
+  const acts = filteredCmdActions();
+  if (cmdIndex >= acts.length) cmdIndex = Math.max(0, acts.length - 1);
+  return `<div class="home-cmd-backdrop" data-home-cmd-backdrop="1">
+    <div class="home-cmd" role="dialog" aria-label="命令面板">
+      <input class="aos-input home-cmd-input" id="home-cmd-input"
+        placeholder="输入动作，如：带货 / 待确认 / 画布" value="${esc(cmdQuery)}" />
+      <div class="home-cmd-list">
+        ${acts.length ? acts.map((a, i) => `
+          <button class="home-cmd-item ${i === cmdIndex ? "active" : ""}"
+            data-home-cmd="${esc(a.id)}" type="button">
+            <strong>${esc(a.label)}</strong><span class="aos-meta">${esc(a.hint)}</span>
+          </button>`).join("")
+        : `<div class="aos-empty">没有匹配的动作</div>`}
+      </div>
+      <div class="aos-meta">↑↓ 选择 · Enter 执行 · Esc 关闭 · Ctrl+K 打开/关闭（中文输入法组合中不触发）</div>
+    </div>
+  </div>`;
+}
+function openCmd(): void {
+  cmdOpen = true; cmdQuery = ""; cmdIndex = 0; paint();
+  requestAnimationFrame(() =>
+    document.getElementById("home-cmd-input")?.focus());
+}
+function closeCmd(): void { cmdOpen = false; paint(); }
+function runCmd(id: string): void {
+  const act = cmdActions().find((a) => a.id === id);
+  cmdOpen = false;
+  if (act) act.run(); else paint();
+}
+
+async function createOneLine(): Promise<void> {
+  actionError = ""; notice = "";
+  const text = oneLine.trim();
+  if (!text) { actionError = "先用一句话写清目标"; paint(); return; }
+  const acc = selectedAccount();
+  if (!acc) { actionError = "无可用派发账号，请先到「账号」登录"; paint(); return; }
+  const tpl = oneLineTpl === "auto" ? inferTemplate(text) : oneLineTpl;
+  oneLineBusy = true; paint();
+  try {
+    const input = tpl === "commerce_video"
+      ? [`商品/目标：${text}`, "价格：待确认", "主卖点：待确认",
+         "规格/目标人群/合规红线：待确认（未填参数下游不得编造）"].join("\n")
+      : text;
+    const created = await invoke<HomeGoal>("agentos_pattern_create_goal", {
+      key: tpl,
+      title: tpl === "commerce_video" ? `带货视频-${text.slice(0, 40)}` : text.slice(0, 80),
+      input, budgetLimit: Number(budget) || 10,
+    });
+    notice = `已按「${templateLabel(tpl)}」创建目标，正在走既有派发路径（确认门会停下等批准）。`;
+    dispatchingGoalId = created.id;
+    oneLineBusy = false; paint();
+    void refresh();
+    await dispatchGoal(created.id, acc.providerId, acc.uuid);
+    notice = "派发流程已结束（或已停在确认门），见项目卡墙待确认/状态，或点卡片进画布。";
+  } catch (e) {
+    fail(e);
+  } finally {
+    oneLineBusy = false;
+    dispatchingGoalId = "";
+    await refresh();
+    paint();
+  }
+}
+
 function panelHtml(): string {
+  const toggle = `<div class="fc-viewtoggle">
+      <button class="${homeMode === "control" ? "active" : ""}" data-home-mode="control" type="button">总控</button>
+      <button class="${homeMode === "canvas" ? "active" : ""}" data-home-mode="canvas" type="button">画布</button>
+      <button class="${homeMode === "list" ? "active" : ""}" data-home-mode="list" type="button">列表</button>
+    </div>`;
   const body = view === "hub" ? hubHtml()
     : view === "approvals" ? approvalsHtml()
     : view === "runs" ? runsHtml()
     : view === "settings" ? settingsHtml()
-    : homeMode === "canvas"
-      ? `<div class="fc-viewtoggle">
-           <button class="active" data-home-mode="canvas" type="button">画布</button>
-           <button data-home-mode="list" type="button">列表</button>
-         </div>${renderFlowCanvas()}`
-      : `<div class="fc-viewtoggle">
-           <button data-home-mode="canvas" type="button">画布</button>
-           <button class="active" data-home-mode="list" type="button">列表</button>
-         </div>${composerHtml()}${pendingPlanHtml()}${goalsHtml()}`;
+    : homeMode === "canvas" ? `${toggle}${renderFlowCanvas()}`
+    : homeMode === "list"
+      ? `${toggle}${composerHtml()}${pendingPlanHtml()}${goalsHtml()}`
+      : `${toggle}${oneLineHtml()}${pendingPlanHtml()}${projectWallHtml()}`;
   return `<div class="home-wrap">
     <main class="home-main">
       ${accountBarHtml()}
       ${bannersHtml()}
       ${body}
+      ${cmdPaletteHtml()}
     </main>
   </div>`;
 }
@@ -840,6 +1038,7 @@ document.addEventListener("click", (ev) => {
       || navKey === "kb" || navKey === "automation") go("agentos", navKey);
     else {
       view = navKey === "home" ? "home" : navKey;
+      if (navKey === "home") homeMode = "control";
       actionError = "";
       go("home");
       paint();
@@ -850,7 +1049,17 @@ document.addEventListener("click", (ev) => {
   }
   if (!t.closest("#home-panel")) return;
   const modeBtn = t.closest<HTMLElement>("[data-home-mode]");
-  if (modeBtn) { homeMode = modeBtn.dataset.homeMode as "canvas" | "list"; paint(); return; }
+  if (modeBtn) { homeMode = modeBtn.dataset.homeMode as typeof homeMode; paint(); return; }
+  if (t.closest("#home-cmd-open")) { openCmd(); return; }
+  const cmdBtn = t.closest<HTMLElement>("[data-home-cmd]");
+  if (cmdBtn?.dataset.homeCmd) { runCmd(cmdBtn.dataset.homeCmd); return; }
+  if (t.closest("[data-home-cmd-backdrop]") && !t.closest(".home-cmd")) { closeCmd(); return; }
+  if (t.closest("#home-oneline-go")) { void createOneLine(); return; }
+  const projBtn = t.closest<HTMLElement>("[data-home-project]");
+  if (projBtn?.dataset.homeProject) {
+    openFlowCanvasGoal(projBtn.dataset.homeProject);
+    homeMode = "canvas"; paint(); return;
+  }
   const nav = t.closest<HTMLElement>("[data-home-nav]")?.dataset.homeNav;
   if (nav) {
     if (nav.startsWith("tab:")) {
@@ -937,7 +1146,9 @@ document.addEventListener("click", (ev) => {
 document.addEventListener("input", (ev) => {
   const t = ev.target as HTMLInputElement | HTMLTextAreaElement;
   if (!t.closest?.("#home-panel")) return;
-  if (t.id === "home-topic") topic = t.value;
+  if (t.id === "home-oneline") { oneLine = t.value; return; }
+  else if (t.id === "home-cmd-input") { cmdQuery = t.value; cmdIndex = 0; paint(); return; }
+  else if (t.id === "home-topic") topic = t.value;
   else if (t.id === "home-budget") { budget = t.value; }
   else if (t.id === "home-subtopics") {
     subtopicsText = t.value;
@@ -951,12 +1162,55 @@ document.addEventListener("input", (ev) => {
 document.addEventListener("change", (ev) => {
   const t = ev.target as HTMLInputElement | HTMLSelectElement;
   if (!t.closest?.("#home-panel")) return;
-  if (t.id === "home-mode") { mode = t.value; paint(); }
+  if (t.id === "home-oneline-tpl") { oneLineTpl = t.value as typeof oneLineTpl; paint(); }
+  else if (t.id === "home-mode") { mode = t.value; paint(); }
   else if (t.id === "home-account") { accountKey = t.value; paint(); }
   else if (t.id === "home-budget") { budget = t.value; paint(); }
   else if (t.id === "home-safety-approve") {
     void saveSafety({ ...safety, autoApprove: (t as HTMLInputElement).checked });
   } else if (t.id === "home-safety-switch") {
     void saveSafety({ ...safety, autoSwitch: (t as HTMLInputElement).checked });
+  }
+});
+
+
+// 命令面板键盘：Ctrl/Cmd+K 开关，↑↓+Enter，Esc 关闭。
+// 中文输入法组合中（isComposing / keyCode 229 / composition 事件）不触发，
+// 避免选词回车误执行动作。
+document.addEventListener("compositionstart", () => { imeComposing = true; });
+document.addEventListener("compositionend", () => { imeComposing = false; });
+document.addEventListener("keydown", (ev) => {
+  if (imeComposing || ev.isComposing || ev.keyCode === 229) return;
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+    if (!document.getElementById("home-panel")) return;
+    ev.preventDefault();
+    if (cmdOpen) closeCmd(); else openCmd();
+    return;
+  }
+  if (!cmdOpen) {
+    if (ev.key === "Enter" && (ev.target as HTMLElement)?.id === "home-oneline") {
+      ev.preventDefault();
+      void createOneLine();
+    }
+    return;
+  }
+  const acts = filteredCmdActions();
+  if (ev.key === "Escape") { ev.preventDefault(); closeCmd(); }
+  else if (ev.key === "ArrowDown") {
+    ev.preventDefault();
+    cmdIndex = acts.length ? (cmdIndex + 1) % acts.length : 0;
+    paint();
+    requestAnimationFrame(() =>
+      document.getElementById("home-cmd-input")?.focus());
+  } else if (ev.key === "ArrowUp") {
+    ev.preventDefault();
+    cmdIndex = acts.length ? (cmdIndex - 1 + acts.length) % acts.length : 0;
+    paint();
+    requestAnimationFrame(() =>
+      document.getElementById("home-cmd-input")?.focus());
+  } else if (ev.key === "Enter") {
+    ev.preventDefault();
+    const act = acts[cmdIndex];
+    if (act) runCmd(act.id);
   }
 });

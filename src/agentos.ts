@@ -10830,6 +10830,116 @@ function isIneligibleNote(note: string): boolean {
     || note.includes("无资格");
 }
 
+
+// ---- 设计 v5 C 架构批：同节点重复派发熔断 + 分层预算 + 路由理由 ----
+// 熔断：同目标同节点 15 分钟窗口内派发入口上限 8 次，超限冷却 5 分钟；
+// 冷却中再派发直接拦截并说明（不标失败、不烧额度），成功完成清零。
+// 计数为前端派发入口计数（媒体逐批补发在同一次派发内不重复计入口，
+// 由节点层预算封顶发送次数）；重启程序后计数重置，步数/预算硬门仍在后端。
+const NODE_DISPATCH_LIMIT = 8;
+const NODE_DISPATCH_WINDOW_MS = 15 * 60 * 1000;
+const NODE_DISPATCH_COOLDOWN_MS = 5 * 60 * 1000;
+type DispatchGuard = { count: number; windowStart: number;
+  cooldownUntil: number; lastAt: number };
+const dispatchGuards = new Map<string, DispatchGuard>();
+const guardKey = (goalId: string, nodeId: string) => `${goalId}:${nodeId}`;
+export function dispatchGuardNote(goalId: string, nodeId: string): string {
+  const g = dispatchGuards.get(guardKey(goalId, nodeId));
+  if (!g) return "";
+  const now = Date.now();
+  if (g.cooldownUntil > now) {
+    return `重复派发熔断冷却中：${Math.ceil((g.cooldownUntil - now) / 1000)} 秒后可再派发`
+      + `（窗口内已派发 ${g.count}/${NODE_DISPATCH_LIMIT} 次）`;
+  }
+  return g.count > 1
+    ? `本节点窗口内已派发 ${g.count}/${NODE_DISPATCH_LIMIT} 次，超限将熔断冷却`
+    : "";
+}
+function checkDispatchCircuit(goalId: string, item: DispatchItem): string {
+  const now = Date.now();
+  const key = guardKey(goalId, item.nodeId);
+  let g = dispatchGuards.get(key);
+  if (!g || now - g.windowStart > NODE_DISPATCH_WINDOW_MS) {
+    g = { count: 0, windowStart: now, cooldownUntil: 0, lastAt: 0 };
+    dispatchGuards.set(key, g);
+  }
+  if (g.cooldownUntil > now) {
+    return `【重复派发熔断】节点「${item.title}」15 分钟内已派发 `
+      + `${g.count} 次（上限 ${NODE_DISPATCH_LIMIT}），冷却中，`
+      + `${Math.ceil((g.cooldownUntil - now) / 1000)} 秒后可再派发；`
+      + "先看失败分类/换账号/改参数，不要连点重试烧额度。节点未标失败、未消耗额度。";
+  }
+  g.count += 1;
+  g.lastAt = now;
+  if (g.count > NODE_DISPATCH_LIMIT) {
+    g.cooldownUntil = now + NODE_DISPATCH_COOLDOWN_MS;
+    return `【重复派发熔断】节点「${item.title}」15 分钟内派发已达 `
+      + `${g.count} 次（上限 ${NODE_DISPATCH_LIMIT}），熔断冷却 5 分钟；`
+      + "先看失败分类/换账号/改参数。节点未标失败、未消耗额度。";
+  }
+  return "";
+}
+function clearDispatchCircuit(goalId: string, nodeId: string): void {
+  dispatchGuards.delete(guardKey(goalId, nodeId));
+}
+
+// 能力路由选择理由（卡面可见）：每次尝试选定账号时记录来源与排除项，
+// 默认避开已知 Ineligible 已有逻辑，这里补「选了谁、为什么」。
+const routeReasons = new Map<string, { text: string; at: number }>();
+export function routeReasonFor(nodeId: string): string {
+  return routeReasons.get(nodeId)?.text ?? "";
+}
+
+// 分层预算（目标/节点/批次，均为账号调用次数估算，非金额）：
+// 目标层 spent/limit 后端计数；节点层单次派发发送次数封顶；
+// 批次层每轮派发预估与目标剩余对比。耗尽时列已完成/未完成，不标 100%。
+const budgetNotes = new Map<string, string>();
+export function budgetNoteFor(goalId: string): string {
+  return budgetNotes.get(goalId) ?? "";
+}
+function nodeBudgetCap(item: DispatchItem): number {
+  const expected = item.expectedMediaCount ?? 0;
+  if (item.mediaKind && expected > 0) {
+    const perBatch = item.mediaKind === "image" ? 4 : 1;
+    return 8 + Math.ceil(expected / perBatch);
+  }
+  return 8;
+}
+function batchEstimate(items: DispatchItem[]): number {
+  return items.reduce((sum, i) => sum + (i.mediaKind
+    ? 1 + Math.ceil((i.expectedMediaCount ?? 0)
+        / (i.mediaKind === "image" ? 4 : 1))
+    : 1), 0);
+}
+async function goalBudgetState(): Promise<{
+  limit: number; spent: number; remaining: number;
+  done: string[]; undone: string[];
+} | null> {
+  const [gs, ns] = await Promise.allSettled([
+    invoke<Goal[]>("agentos_list_goals"),
+    invoke<Node[]>("agentos_list_nodes", { goalId: selected }),
+  ]);
+  if (gs.status === "fulfilled") goals = gs.value;
+  if (ns.status === "fulfilled") nodes = ns.value;
+  const g = goals.find((x) => x.id === selected);
+  if (!g) return null;
+  const doneStates = ["done", "completed", "approved", "skipped", "compensated"];
+  return {
+    limit: g.budgetLimit, spent: g.budgetSpent,
+    remaining: g.budgetLimit > 0 ? g.budgetLimit - g.budgetSpent : Infinity,
+    done: nodes.filter((n) => doneStates.includes(n.status)).map((n) => n.title),
+    undone: nodes.filter((n) => !doneStates.includes(n.status)).map((n) => n.title),
+  };
+}
+function budgetExhaustedNote(layer: string, st: {
+  limit: number; spent: number; done: string[]; undone: string[];
+}): string {
+  return `【分层预算·${layer}耗尽】目标预算已用 ≈${st.spent}/${st.limit} 次（估算），`
+    + `已完成 ${st.done.length} 个节点（${st.done.join("、") || "无"}），`
+    + `未完成 ${st.undone.length} 个（${st.undone.join("、") || "无"}）；`
+    + "保留部分产物，未完成不标 100%，调高预算后重新派发续跑。";
+}
+
 // 从回复提取媒体引用（链接/cache:/data:，按类型扩展名过滤，去重）。
 function extractMediaUrls(reply: string, kind: string): string[] {
   const all = [
@@ -11091,6 +11201,28 @@ async function dispatchAll(): Promise<void> {
         { goalId: selected, useKb });
       if (items.length === 0) break;
       if (items.every((i) => gatedNodes.has(i.nodeId))) break; // 全被闸口拦截，等批准
+      // 分层预算·批次层：本轮预估 vs 目标剩余；耗尽整轮暂停并列清单，
+      // 将耗（≥80% 或预估超剩余）提前预警但不冒充完成、不断已完成产物。
+      const batchSt = await goalBudgetState().catch(() => null);
+      if (batchSt && batchSt.limit > 0) {
+        const est = batchEstimate(items);
+        if (batchSt.remaining <= 0) {
+          message = budgetExhaustedNote("目标层", batchSt);
+          budgetNotes.set(selected, message);
+          break;
+        }
+        if (batchSt.spent / batchSt.limit >= 0.8 || est > batchSt.remaining) {
+          const warn = `【分层预算预警】目标预算已用 ≈${batchSt.spent}/${batchSt.limit} 次，`
+            + `本批次预估 ≈${est} 次、剩余 ≈${batchSt.remaining} 次`
+            + `${est > batchSt.remaining ? "，预估超剩余，可能中途耗尽停在未完成清单" : ""}；`
+            + `已完成 ${batchSt.done.length} 个、未完成 ${batchSt.undone.length} 个节点。`;
+          budgetNotes.set(selected, warn);
+          message = warn;
+        } else {
+          budgetNotes.set(selected,
+            `分层预算：目标 ≈${batchSt.spent}/${batchSt.limit} 次 · 本批次预估 ≈${est} 次 · 剩余 ≈${batchSt.remaining} 次（估算）`);
+        }
+      }
       // 第十三轮轮次硬上限：每轮计一轮，超限熔断暂停目标
       const roundTick = await invoke<{ enabled: boolean;
         allowed: boolean; note: string }>("agentos_step_limit_tick",
@@ -11171,6 +11303,22 @@ async function dispatchWithFailover(
   const runSecs = toPolicy && toPolicy.runTimeoutSecs > 0
     ? toPolicy.runTimeoutSecs : policy.timeoutSecs;
   const idleSecs = toPolicy?.idleTimeoutSecs ?? 0;
+  // 同节点重复派发熔断（上限+冷却+说明）：连点重试/反复重派先拦下，
+  // 不标失败、不发账号请求；成功完成清零（见 complete 处）。
+  const circuitNote = checkDispatchCircuit(selected, item);
+  if (circuitNote) {
+    gatedNodes.add(item.nodeId);
+    message = circuitNote;
+    return;
+  }
+  // 分层预算·目标层：派发前查剩余，耗尽暂停并列已完成/未完成。
+  const goalSt = await goalBudgetState().catch(() => null);
+  if (goalSt && goalSt.limit > 0 && goalSt.remaining <= 0) {
+    gatedNodes.add(item.nodeId);
+    message = budgetExhaustedNote("目标层", goalSt);
+    budgetNotes.set(selected, message);
+    return;
+  }
   // 第十轮派发闸口：耐久审批门接派发（未批准拦截，节点退回 pending）
   const gate = await invoke<{ allowed: boolean; gateId: string;
     status: string; note: string }>("agentos_dispatch_gate_check",
@@ -11222,7 +11370,25 @@ async function dispatchWithFailover(
     return;
   }
   // 第十三轮节点步数硬上限：每次向账号发送计一步（含返工重发）
+  // 分层预算·节点层：单次派发内发送次数封顶（含补发/回喂/返工重发），
+  // 超限暂停本节点并说明，可重新派发续跑（媒体已落账镜头不重发）。
+  let nodeSends = 0;
+  const nodeCap = nodeBudgetCap(item);
   const stepTick = async (): Promise<boolean> => {
+    if (nodeSends >= nodeCap) {
+      gatedNodes.add(item.nodeId);
+      const doneStates = ["done", "completed", "approved", "skipped", "compensated"];
+      const done = nodes.filter((n) => doneStates.includes(n.status));
+      const undone = nodes.filter((n) => !doneStates.includes(n.status));
+      message = `【分层预算·节点层耗尽】节点「${item.title}」本次派发已发送 `
+        + `${nodeSends} 次（节点上限 ${nodeCap} 次，估算），暂停不再发送；`
+        + `已完成 ${done.length} 个节点、未完成 ${undone.length} 个`
+        + `（${undone.map((n) => n.title).join("、") || "无"}），不标 100%。`
+        + "确认账号/参数后重新派发可续跑，已落账产物不重发。";
+      budgetNotes.set(selected, message);
+      return false;
+    }
+    nodeSends += 1;
     const r = await invoke<{ enabled: boolean; allowed: boolean;
       note: string }>("agentos_step_limit_tick",
       { goalId: selected, nodeId: item.nodeId, kind: "node_step" })
@@ -11294,6 +11460,27 @@ async function dispatchWithFailover(
       || acc?.providerId || item.providerId || fallbackProvider;
     const uuid = (attempt === 0 && !routedBad && routed?.accountUuid)
       || acc?.accountUuid || item.accountUuid || fallbackUuid;
+    // 能力路由理由落卡：选了谁、能力、来源、避开了什么
+    {
+      const cap = item.mediaKind === "image" ? "生图"
+        : item.mediaKind === "video" ? "视频" : `文本/${item.kind}`;
+      const source = attempt === 0 && !routedBad && routed?.providerId === pid
+          && routed?.accountUuid === uuid
+        ? `ModelRouter ${routed.tier || "默认"}档`
+        : acc && acc.providerId === pid && acc.accountUuid === uuid
+          ? (order.indexOf(`${acc.providerId}:${acc.accountUuid}`) >= 0
+              ? `账号池 fallback 顺序第 ${rank(acc) + 1} 位`
+              : "账号池可用候选（负载排序）")
+        : item.providerId === pid && item.accountUuid === uuid
+          ? "节点指派账号" : "总控/界面所选账号";
+      const cooling = fresh.filter((a) => a.enabled
+        && a.cooldownUntilMs > Date.now()).length;
+      routeReasons.set(item.nodeId, { at: Date.now(), text:
+        `执行账号 ${pid || "未指派"} · 能力 ${cap} · 选择理由：${source}`
+        + `${ineligible.length ? `；已避开 ${ineligible.length} 个已知 Ineligible 账号` : "；无已知 Ineligible 候选"}`
+        + `${cooling ? `；${cooling} 个账号冷却中跳过` : ""}`
+        + `${attempt > 0 ? `；第 ${attempt + 1} 次尝试（换账号）` : ""}` });
+    }
     // 无池候选且落点账号已知 Ineligible：明确失败，不切回重蹈覆辙
     // （媒体已全部落账的续跑不派发，不受账号状态影响）
     if (!recoveredReply && !acc && ineligible.some((a) => a.providerId === pid
@@ -11671,6 +11858,7 @@ async function dispatchWithFailover(
       // 预算按已派发节点计 1 次调用（估算），不再恒为 0
       await invoke("agentos_complete_node",
         { nodeId: item.nodeId, output: finalOutput, cost: 1, passed });
+      if (passed) clearDispatchCircuit(selected, item.nodeId);
       recordTrace(passed ? "done" : "failed", finalOutput,
         structuredRetries > 0
           ? `结构化校验回喂重试 ${structuredRetries} 次后通过` : "",

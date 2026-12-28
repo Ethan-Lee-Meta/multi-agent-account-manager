@@ -18013,3 +18013,24 @@ html[data-theme="dark"] .update-grace-banner {
 .fc-empty-state strong{font-size:17px}
 .fc-steps,.home-steps{margin:0;padding-left:20px;display:grid;gap:4px;font-size:13.5px;color:#55565e;line-height:1.6}
 .home-steps{margin:8px 0}
+
+/* v5 C 总控重构：一句话总控/项目卡墙/命令面板（浅色极简延续现有 token） */
+.home-oneline{border-color:var(--card-active-border)}
+.home-oneline-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.home-oneline-input{flex:1 1 380px;font-size:15px;padding:12px 14px}
+.home-oneline-tpl{flex:0 1 190px;width:auto;padding:11px}
+.home-project-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.home-project-card{display:grid;gap:6px;text-align:left;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px;cursor:pointer;font:inherit;color:var(--text-main)}
+.home-project-card:hover{border-color:var(--card-active-border);background:var(--card-hover)}
+.home-project-head{display:flex;gap:8px;align-items:flex-start;justify-content:space-between}
+.home-project-head strong{font-size:14px;line-height:1.4}
+.home-budget-bar{display:block;height:6px;background:#ececf1;border-radius:99px;overflow:hidden}
+.home-budget-bar i{display:block;height:100%;background:#3b82f6;border-radius:99px}
+.home-cmd-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.32);display:grid;justify-items:center;align-items:start;padding:12vh 16px 16px;z-index:60;box-sizing:border-box}
+.home-cmd{width:min(560px,100%);background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:14px;display:grid;gap:10px;box-shadow:0 18px 50px rgba(15,23,42,.22)}
+.home-cmd-input{font-size:15px;padding:12px 14px}
+.home-cmd-list{display:grid;gap:4px;max-height:46vh;overflow-y:auto}
+.home-cmd-item{display:flex;gap:10px;align-items:baseline;justify-content:space-between;text-align:left;background:transparent;border:1px solid transparent;border-radius:10px;padding:10px 12px;cursor:pointer;font:inherit;color:var(--text-main)}
+.home-cmd-item.active{background:var(--rail-active);border-color:var(--card-active-border)}
+.fc-route-reason{font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:7px 10px;line-height:1.5}
+.fc-budget-note{margin-top:12px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:14px;padding:10px 14px;font-size:13px;line-height:1.6}

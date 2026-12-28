@@ -5,7 +5,7 @@
 // 引擎不动：目标/节点/审批/派发全部复用既有 invoke 与 dispatchGoal，
 // 安全默认值（自动审批/自动切号默认关）不在此层触碰。
 import { invoke } from "@tauri-apps/api/core";
-import { dispatchGoal } from "./agentos";
+import { budgetNoteFor, dispatchGoal, dispatchGuardNote, routeReasonFor } from "./agentos";
 import { classifyFailure, formatElapsed, isIrreversibleAction } from "./failure";
 
 type Goal = { id: string; title: string; input?: string; status: string; template?: string;
@@ -155,6 +155,13 @@ export function renderFlowCanvas(): string {
   return `<div id="flow-canvas">${html()}</div>`;
 }
 
+// 总控项目卡墙点进画布：指定目标（不新建、不改派发状态）
+export function openFlowCanvasGoal(id: string): void {
+  goalId = id;
+  pickedImage = "";
+  void refresh();
+}
+
 // ---- 媒体预览（产物占卡面 60%） ----
 function mediaOf(stageNodes: Node[], approvals: Approval[]): string[] {
   const urls: string[] = [];
@@ -249,6 +256,11 @@ function stageCard(def: StageDef, idx: number, stageNodes: Node[],
         title="${esc(accObj.providerId)} · ${esc(accObj.alias || "")}">${esc((accObj.alias || accObj.providerId || "?").slice(0, 1).toUpperCase())}</span>
         <span class="fc-meta">${esc(accObj.providerId)}</span>` : ""}
     </div>
+    ${stageNodes.map((n) => routeReasonFor(n.id)).filter(Boolean).slice(-1)
+      .map((r) => `<div class="fc-route-reason">${esc(r)}</div>`).join("")}
+    ${stageNodes.map((n) => dispatchGuardNote(goal()?.id ?? "", n.id))
+      .filter(Boolean).slice(-1)
+      .map((r) => `<div class="fc-failure"><span class="fc-fail-tag">熔断</span><span>${esc(r)}</span></div>`).join("")}
     <div class="fc-preview">${previewHtml(def, stageNodes, approvals, state)}</div>
     ${state === "running" && runningNode ? `<div class="fc-waiting" role="status">
       <span>正在执行「${esc(runningNode.title)}」，等待账号回复…</span>
@@ -416,6 +428,12 @@ function html(): string {
     </div>
     ${error ? `<div class="fc-error">${esc(error)}</div>` : ""}
     ${notice ? `<div class="fc-notice">${esc(notice)}</div>` : ""}
+    ${g && budgetNoteFor(g.id) ? `<div class="fc-budget-note">${esc(budgetNoteFor(g.id))}</div>` : ""}
+    ${g && g.budgetLimit > 0 && g.budgetSpent >= g.budgetLimit && pct < 100
+      ? `<div class="fc-failure"><span class="fc-fail-tag">预算耗尽</span>
+         <span>已完成阶段：${grouped.filter((x) => x.state === "done").map((x) => x.def.label).join("、") || "无"}；
+         未完成阶段：${grouped.filter((x) => x.state !== "done").map((x) => `${x.def.label}（${STATE_LABEL[x.state]}）`).join("、")}。
+         保留部分产物，不标 100%，调高预算后重新派发续跑。</span></div>` : ""}
     ${galleryHtml()}
     ${templateFormHtml()}
     ${assetCardHtml()}
