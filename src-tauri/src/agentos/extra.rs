@@ -456,10 +456,39 @@ pub fn parse_shot_count(text: &str) -> usize {
     }
     if any && (1..=30).contains(&n) { Some(n) } else { None }
   };
+  // 中文数字镜头表述（八个镜头/共八镜/镜头八）：解析不到会让
+  // expected=0、数量门失效放行（v11 关键帧 4 张判完成嫌疑）。
+  let cn = |c: char| -> Option<usize> {
+    match c {
+      '一' => Some(1), '二' | '两' => Some(2), '三' => Some(3),
+      '四' => Some(4), '五' => Some(5), '六' => Some(6),
+      '七' => Some(7), '八' => Some(8), '九' => Some(9),
+      '十' => Some(10), _ => None,
+    }
+  };
   let mut best = 0usize;
   for i in 0..chars.len() {
     if chars[i] == '镜' && i + 1 < chars.len() && chars[i + 1] == '头' {
       if let Some(n) = num_after(i + 2) { best = best.max(n); }
+      // 镜头1-8 / 镜头1~8 范围取上限
+      let mut j = i + 2;
+      while j < chars.len() && chars[j] == ' ' { j += 1; }
+      let mut a = 0usize; let mut any_a = false;
+      while j < chars.len() && chars[j].is_ascii_digit() {
+        a = a * 10 + chars[j] as usize - '0' as usize; any_a = true; j += 1;
+      }
+      if any_a && j < chars.len() && ['-', '~', '～', '—'].contains(&chars[j]) {
+        if let Some(b) = num_after(j + 1) { best = best.max(b); }
+      }
+      if i + 2 < chars.len() {
+        if let Some(n) = cn(chars[i + 2]) { best = best.max(n); }
+      }
+    }
+    if let Some(n) = cn(chars[i]) {
+      let rest: String = chars[i + 1..chars.len().min(i + 4)].iter().collect();
+      if rest.starts_with('镜') || rest.starts_with("个镜头") {
+        best = best.max(n);
+      }
     }
     // N镜 / N个镜头（总数表述）
     if chars[i].is_ascii_digit() {
@@ -1351,6 +1380,9 @@ mod tests {
     assert_eq!(parse_shot_count("分镜45秒8镜 镜头1 镜头8"), 8);
     assert_eq!(parse_shot_count("共6个镜头"), 6);
     assert_eq!(parse_shot_count("无镜头信息"), 0);
+    assert_eq!(parse_shot_count("8镜头框架，镜头2-6口播待确认"), 8);
+    assert_eq!(parse_shot_count("共八个镜头"), 8);
+    assert_eq!(parse_shot_count("镜头1-8 逐镜生成"), 8);
     assert_eq!(shot_range_count("1-6"), 6);
     assert_eq!(shot_range_count("3"), 1);
     assert_eq!(expected_media_count("image", 8, 0), 16);

@@ -5,7 +5,7 @@
 // 引擎不动：目标/节点/审批/派发全部复用既有 invoke 与 dispatchGoal，
 // 安全默认值（自动审批/自动切号默认关）不在此层触碰。
 import { invoke } from "@tauri-apps/api/core";
-import { budgetNoteFor, dispatchGoal, dispatchGuardNote, routeReasonFor } from "./agentos";
+import { budgetNoteFor, dispatchGoal, dispatchGuardNote, isProtocolIneligible, routeReasonFor } from "./agentos";
 import { classifyFailure, formatElapsed, isIrreversibleAction } from "./failure";
 
 type Goal = { id: string; title: string; input?: string; status: string; template?: string;
@@ -91,8 +91,13 @@ function goal(): Goal | null {
     ?? overview?.goals[0] ?? null;
 }
 function account(): Account | null {
-  return accounts.find((a) => `${a.providerId}|${a.uuid}` === accountKey)
-    ?? accounts.find((a) => a.authState === "authenticated") ?? accounts[0] ?? null;
+  const picked = accounts.find((a) => `${a.providerId}|${a.uuid}` === accountKey);
+  if (picked && !isProtocolIneligible(picked.providerId)) return picked;
+  // 默认派发排除已知协议派发 Ineligible（如小豆），与换账号重试同一
+  // 逻辑；旧版默认第一个在线账号，每轮先撞资格失败（v11 实测）。
+  return accounts.find((a) => a.authState === "authenticated"
+      && !isProtocolIneligible(a.providerId))
+    ?? picked ?? accounts[0] ?? null;
 }
 
 function paint(): void {
@@ -492,14 +497,14 @@ async function createFromTemplate(): Promise<void> {
       ].join("\n");
       const created = await invoke<Goal>("agentos_pattern_create_goal", {
         key: "commerce_video", title: `带货视频-${fName.trim()}`,
-        input: detail, budgetLimit: 10,
+        input: detail, budgetLimit: 20,
       });
       goalId = created.id;
       notice = "带货流程已铺开（5 步），确认计划后点「派发执行」。";
     } else {
       if (!fTopic.trim()) throw new Error("先填研究主题");
       const created = await invoke<Goal>("agentos_pattern_create_goal", {
-        key: "research", title: fTopic.trim(), input: fTopic.trim(), budgetLimit: 10,
+        key: "research", title: fTopic.trim(), input: fTopic.trim(), budgetLimit: 20,
       });
       goalId = created.id;
       notice = "研究报告流程已铺开（4 步），确认计划后点「派发执行」。";
@@ -523,11 +528,11 @@ async function dispatch(): Promise<void> {
   const pool = await invoke<{ providerId: string; accountUuid: string;
     note: string }[]>("agentos_pool_list").catch(() => []);
   const bad = new Set(pool
-    .filter((a) => /ineligible/i.test(a.note ?? "")
-      || (a.note ?? "").includes("不符合资格"))
+    .filter((a) => isProtocolIneligible(a.providerId, a.note ?? ""))
     .map((a) => `${a.providerId}|${a.accountUuid}`));
-  if (bad.has(`${acc.providerId}|${acc.uuid}`)) {
+  if (isProtocolIneligible(acc.providerId) || bad.has(`${acc.providerId}|${acc.uuid}`)) {
     const next = accounts.find((a) => a.authState === "authenticated"
+      && !isProtocolIneligible(a.providerId)
       && !bad.has(`${a.providerId}|${a.uuid}`));
     if (!next) {
       error = "默认账号已知不符合资格且无其他可用在线账号，先登录另一个账号再试";
@@ -568,6 +573,7 @@ async function retryStage(stageKey: string, switchAccount: boolean): Promise<voi
         || (a.note ?? "").includes("不符合资格"))
       .map((a) => `${a.providerId}|${a.accountUuid}`));
     const online = accounts.filter((a) => a.authState === "authenticated"
+      && !isProtocolIneligible(a.providerId)
       && !bad.has(`${a.providerId}|${a.uuid}`));
     const next = online.find((a) => a.uuid !== cur?.uuid);
     if (!next) {

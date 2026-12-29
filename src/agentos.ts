@@ -10825,9 +10825,15 @@ type Snap = { cueDirectChats?: { providerId?: string; accountUuid: string; messa
 // 协议派发资格失败标记（后端 pool_report 长冷却+note 标记）：自动换账号与
 // 默认派发候选排除，不再切回已知 Ineligible 的账号（如小豆协议派发）；
 // 用户在账号池手动开关可清除标记。网页模式不受影响。
-function isIneligibleNote(note: string): boolean {
+export function isIneligibleNote(note: string): boolean {
   return /ineligible/i.test(note) || note.includes("不符合资格")
     || note.includes("无资格");
+}
+// 小豆协议派发已知不符合资格（多次实测 Ineligible user）：标记落池前
+// 默认派发也必须排除，不能每轮先撞一次失败才记录。仅协议派发，
+// 网页模式不受影响；不绕任何风控。
+export function isProtocolIneligible(providerId: string, note = ""): boolean {
+  return providerId === "xiaodou" || isIneligibleNote(note);
 }
 
 
@@ -10954,6 +10960,20 @@ function extractMediaUrls(reply: string, kind: string): string[] {
   const picked = urls.length ? urls
     : reply.includes("【媒体附件】") ? all : [];
   return [...new Set(picked)];
+}
+
+// 媒体引用规范化去重：同一图片的 cache:/https/带签名参数等不同
+// 引用形态只计一张，防数量门被重复引用灌满（v11 关键帧仅 4 张却
+// 判完成嫌疑）。以文件名（去扩展名）为键。
+export function canonicalMediaRefs(refs: string[]): string[] {
+  const seen = new Map<string, string>();
+  for (const r of refs) {
+    const clean = r.split(/[?#]/)[0];
+    const base = clean.split("/").pop() ?? clean;
+    const key = base.replace(/\.[a-z0-9]+$/i, "").toLowerCase() || clean;
+    if (!seen.has(key)) seen.set(key, r);
+  }
+  return [...seen.values()];
 }
 
 // 按已回填数量推定缺失镜头（媒体按镜头顺序生成为前提，补发时点名）：
@@ -11444,10 +11464,10 @@ async function dispatchWithFailover(
       const i = order.indexOf(`${a.providerId}:${a.accountUuid}`);
       return i >= 0 ? i : order.length + 1;
     };
-    const ineligible = fresh.filter((a) => isIneligibleNote(a.note ?? ""));
+    const ineligible = fresh.filter((a) => isProtocolIneligible(a.providerId, a.note ?? ""));
     const candidates = fresh
       .filter((a) => a.enabled && a.cooldownUntilMs <= Date.now() && !tried.has(a.id)
-        && !isIneligibleNote(a.note ?? ""))
+        && !isProtocolIneligible(a.providerId, a.note ?? ""))
       .sort((a, b) => rank(a) - rank(b)
         || (a as unknown as { lastOkMs: number }).lastOkMs
           - (b as unknown as { lastOkMs: number }).lastOkMs);
@@ -11483,8 +11503,9 @@ async function dispatchWithFailover(
     }
     // 无池候选且落点账号已知 Ineligible：明确失败，不切回重蹈覆辙
     // （媒体已全部落账的续跑不派发，不受账号状态影响）
-    if (!recoveredReply && !acc && ineligible.some((a) => a.providerId === pid
-        && a.accountUuid === uuid)) {
+    if (!recoveredReply && !acc && (isProtocolIneligible(pid)
+        || ineligible.some((a) => a.providerId === pid
+        && a.accountUuid === uuid))) {
       failures.push(`【确定性拒绝】账号 ${pid} 协议派发已知不符合资格（Ineligible），已排除出派发候选；`
         + "请换其他账号，或在账号池手动开关该账号清除标记后重试（网页模式不受影响）");
       break;
@@ -11572,8 +11593,8 @@ async function dispatchWithFailover(
           && (item.expectedMediaCount ?? 0) > 0) {
         const expected = item.expectedMediaCount ?? 0;
         // 已落账引用计入进度：续跑只补缺失，不从零累计
-        let urls = [...new Set([...mediaStateRefs(mediaState),
-          ...extractMediaUrls(reply, item.mediaKind)])];
+        let urls = canonicalMediaRefs([...mediaStateRefs(mediaState),
+          ...extractMediaUrls(reply, item.mediaKind)]);
         let noGain = 0;
         // 每批只补 2 个镜头（图 4 张/视频 1 段）：v6 实测每批仍一次要
         // 全部缺失 7 镜头×2=14 张，与首轮同病，账号单轮上限下回填 1 张
@@ -11620,8 +11641,8 @@ async function dispatchWithFailover(
           // 本批回填立即落账，下一批/重试据此跳过已完成镜头
           mediaState = await recordReplyMedia(item, mediaState, fill);
           const before = urls.length;
-          urls = [...new Set([...urls, ...mediaStateRefs(mediaState),
-            ...extractMediaUrls(fill, item.mediaKind)])];
+          urls = canonicalMediaRefs([...urls, ...mediaStateRefs(mediaState),
+            ...extractMediaUrls(fill, item.mediaKind)]);
           reply = `${reply}\n【补发第 ${round + 1} 批】\n${fill}`;
           noGain = urls.length > before ? 0 : noGain + 1;
         }
@@ -11811,8 +11832,8 @@ async function dispatchWithFailover(
         // 「已落账 ∪ 本轮回复」计数，续跑媒体不因 reply 替换丢失。
         if (!mediaState) mediaState = await fetchMediaShotState(item);
         mediaState = await recordReplyMedia(item, mediaState, reply);
-        mediaUrls = [...new Set([...mediaStateRefs(mediaState),
-          ...extractMediaUrls(reply, item.mediaKind)])];
+        mediaUrls = canonicalMediaRefs([...mediaStateRefs(mediaState),
+          ...extractMediaUrls(reply, item.mediaKind)]);
         if (!mediaUrls.length) {
           throw new Error(
             `media_missing:节点「${item.title}」未生成真实${item.mediaKind === "image" ? "图片" : "视频"}：` +
@@ -11823,8 +11844,14 @@ async function dispatchWithFailover(
         // 期望数由后端按分镜镜头数算（图=镜头×2，视频=段数+1拼接成片），
         // 不足判失败可重试，不标完成。去重后计数。
         const expected = item.expectedMediaCount ?? 0;
-        const got = new Set(mediaUrls).size;
-        if (expected > 0 && got < expected) {
+        const got = mediaUrls.length;
+        if (expected <= 0) {
+          throw new Error(
+            `media_incomplete:节点「${item.title}」无法验收：分镜镜头数未解析出`
+            + `（期望媒体数=0），实际回填 ${got} 个。镜头数未知时不得放行冒充完成；`
+            + "请确认剧本/分镜产出含明确镜头编号（如镜头1…镜头8）后从此节点重跑。");
+        }
+        if (got < expected) {
           throw new Error(
             `media_incomplete:节点「${item.title}」媒体数量不足：期望至少 ${expected} 个` +
             `${item.mediaKind === "image" ? "候选图（每镜头2张）" : "视频（每镜头一段+1条拼接成片）"}` +
@@ -11841,7 +11868,17 @@ async function dispatchWithFailover(
             `已回填镜头已逐镜头落账，节点判失败，可重试/换账号续跑只补缺失镜头，不得以部分产出冒充完成。`);
         }
       }
-      const passed = item.kind !== "verify" || /通过|pass/i.test(reply);
+      if (item.mediaKind === "video" && mediaState && !mediaState.spliceDone) {
+        throw new Error(
+          `media_incomplete:节点「${item.title}」缺拼接成片：视频段已回填 `
+          + `${mediaUrls.length} 个，但无按顺序拼接的完整成片落账。`
+          + "只有分段/Take 预览不算完成，节点判失败，可重试续跑只补拼接成片。");
+      }
+      // verify/Lint 判定：先查否定结论——「不通过」含「通过」，
+      // 旧正则误判 Lint 不通过为通过、带病进生成（v11 实测）。
+      const verifyFailed = /不通过|未通过|不达标|严重项[^。\n]{0,12}(不通过|未过)|结论[:：]\s*(不通过|未通过|fail)|\bfail(ed)?\b/i.test(reply);
+      const passed = item.kind !== "verify"
+        || (!verifyFailed && /通过|pass/i.test(reply));
       // 第十一轮用量与实验结果落账
       await invoke("agentos_token_budget_record",
         { goalId: selected, nodeId: item.nodeId, prompt, reply,

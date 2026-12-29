@@ -2,7 +2,7 @@
 // 左侧导航 + 总控/Hub/审批/运行记录/设置子视图；项目/目标/技能模式/知识库
 // 项目/目标/技能/知识库/自动化为 agentos 独立视图，账号→chats（经 agentos-nav 事件通知 main.ts）。
 import { invoke } from "@tauri-apps/api/core";
-import { budgetNoteFor, dispatchGoal } from "./agentos";
+import { budgetNoteFor, dispatchGoal, isProtocolIneligible } from "./agentos";
 import { openFlowCanvasGoal, renderFlowCanvas } from "./flowcanvas";
 import { classifyFailure, formatElapsed, isIrreversibleAction } from "./failure";
 
@@ -42,6 +42,7 @@ let view: View = "home";
 let homeMode: "control" | "canvas" | "list" = "control"; // v5 C：首页一句话总控优先，画布为项目内视图，旧总控降列表二级
 let overview: HomeOverview | null = null;
 let accounts: Account[] = [];
+let poolNotes = new Map<string, string>(); // provider|uuid -> pool note（Ineligible 标记）
 let safety: Safety = { autoApprove: false, autoSwitch: false };
 let gov: GovPolicy | null = null;
 let watchdogHits: WatchdogHit[] = [];
@@ -53,7 +54,7 @@ let refreshing = false;
 // 总控表单状态（模块级保存，局部 paint 不丢）
 let topic = "";
 let mode = "parallel"; // parallel=并行调研 / peer / review
-let budget = "10";
+let budget = "20";
 let accountKey = ""; // `${providerId}|${uuid}`
 let subtopicsText = "";
 let subtopicsSource: "" | "commander" | "default" = "";
@@ -139,10 +140,16 @@ async function refresh(): Promise<void> {
   refreshing = true;
   const errors: string[] = [];
   try {
-    const [ov, snap] = await Promise.allSettled([
+    const [ov, snap, pool] = await Promise.allSettled([
       invoke<HomeOverview>("agentos_home_overview"),
       invoke<Snap>("get_manager_state"),
+      invoke<{ providerId: string; accountUuid: string; note: string }[]>(
+        "agentos_pool_list"),
     ]);
+    if (pool.status === "fulfilled") {
+      poolNotes = new Map(pool.value.map((a) =>
+        [`${a.providerId}|${a.accountUuid}`, a.note ?? ""]));
+    }
     if (ov.status === "fulfilled") {
       overview = ov.value;
       const nowMs = Date.now();
@@ -155,8 +162,16 @@ async function refresh(): Promise<void> {
     }
     if (snap.status === "fulfilled") {
       accounts = snap.value.accounts ?? [];
-      if (!selectedAccount() && accounts.length) {
-        const first = accounts.find((a) => a.authState === "authenticated") ?? accounts[0];
+      const cur = selectedAccount();
+      if ((!cur || isProtocolIneligible(cur.providerId,
+          poolNotes.get(accountKey) ?? "")) && accounts.length) {
+        // 默认选可用账号：排除已知协议派发 Ineligible（如小豆），
+        // 不再默认第一个在线账号撞资格失败（v11 实测）。
+        const first = accounts.find((a) => a.authState === "authenticated"
+          && !isProtocolIneligible(a.providerId,
+            poolNotes.get(`${a.providerId}|${a.uuid}`) ?? ""))
+          ?? accounts.find((a) => a.authState === "authenticated")
+          ?? accounts[0];
         accountKey = `${first.providerId}|${first.uuid}`;
       }
     } else {
@@ -571,7 +586,17 @@ function oneLineHtml(): string {
         ${oneLineBusy || dispatchingGoalId ? "disabled" : ""}>${oneLineBusy ? "创建派发中…" : "创建并派发"}</button>
     </div>
     <div class="aos-row">
-      <span class="aos-meta">派发账号：${acc ? `${esc(acc.providerId)} · ${esc(acc.alias || acc.uuid.slice(0, 8))} · ${authLabel(acc.authState)}` : "未选择（先到账号页登录）"} · 预算上限 ${esc(budget)} 次（估算）</span>
+      <label class="aos-meta">派发账号
+        <select class="aos-select" id="home-account">${accounts.map((a) => {
+          const key = `${a.providerId}|${a.uuid}`;
+          const bad = isProtocolIneligible(a.providerId, poolNotes.get(key) ?? "");
+          return `<option value="${esc(key)}" ${key === accountKey ? "selected" : ""} ${bad ? "disabled" : ""}>${esc(a.providerId)} · ${esc(a.alias || "账号")} · ${authLabel(a.authState)}${bad ? " · 已知不符合资格（协议派发排除）" : ""}</option>`;
+        }).join("")}</select></label>
+      <label class="aos-meta">预算上限（次，估算）
+        <input class="aos-input" id="home-budget" type="number" min="1" step="1"
+          value="${esc(budget)}" style="width:72px" /></label>
+      ${acc && isProtocolIneligible(acc.providerId, poolNotes.get(accountKey) ?? "")
+        ? `<span class="home-warn">所选账号已知不符合资格，已排除协议派发，请换账号</span>` : ""}
       <button class="aos-btn" data-home-mode="canvas" type="button">模板画廊 / 画布</button>
       <button class="aos-btn" data-home-nav="view:approvals" type="button">查看待确认${(overview?.pendingApprovals.length ?? 0) ? `（${overview!.pendingApprovals.length}）` : ""}</button>
       <button class="aos-btn" data-home-nav="tab:chats" type="button">账号</button>
@@ -705,6 +730,10 @@ async function createOneLine(): Promise<void> {
   if (!text) { actionError = "先用一句话写清目标"; paint(); return; }
   const acc = selectedAccount();
   if (!acc) { actionError = "无可用派发账号，请先到「账号」登录"; paint(); return; }
+  if (isProtocolIneligible(acc.providerId, poolNotes.get(accountKey) ?? "")) {
+    actionError = "所选账号已知协议派发不符合资格，已排除；请在上方换一个可用账号";
+    paint(); return;
+  }
   const tpl = oneLineTpl === "auto" ? inferTemplate(text) : oneLineTpl;
   oneLineBusy = true; paint();
   try {
@@ -715,7 +744,7 @@ async function createOneLine(): Promise<void> {
     const created = await invoke<HomeGoal>("agentos_pattern_create_goal", {
       key: tpl,
       title: tpl === "commerce_video" ? `带货视频-${text.slice(0, 40)}` : text.slice(0, 80),
-      input, budgetLimit: Number(budget) || 10,
+      input, budgetLimit: Number(budget) || 20,
     });
     notice = `已按「${templateLabel(tpl)}」创建目标，正在走既有派发路径（确认门会停下等批准）。`;
     dispatchingGoalId = created.id;
