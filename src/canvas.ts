@@ -172,9 +172,11 @@ function nodeHtml(n: CNode): string {
   const mediaThumb = (c: string) =>
     /\.(mp4|mov|webm)(\?|$)/i.test(c)
       ? `<video src="${esc(c)}" controls style="width:96px;height:64px;object-fit:cover"></video>`
-      : /^https?:/.test(c)
-        ? `<img src="${esc(c)}" style="width:56px;height:56px;object-fit:cover" />`
-        : esc(c.slice(0, 30));
+      : c.startsWith("cache:")
+        ? `<img data-cache-file="${esc(c.slice(6))}" style="width:56px;height:56px;object-fit:cover" />`
+        : /^https?:/.test(c)
+          ? `<img src="${esc(c)}" style="width:56px;height:56px;object-fit:cover" />`
+          : esc(c.slice(0, 30));
   const cands = n.candidates.length
     ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${n.candidates.map((c, i) =>
         `<button data-canvas-pick="${n.id}:${i}" style="border:${i === n.selected ? "2px solid #2dd4bf" : "1px solid #555"};padding:1px;background:none;cursor:pointer">

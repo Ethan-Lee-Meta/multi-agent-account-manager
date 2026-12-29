@@ -1199,6 +1199,7 @@ function hydrateCachedMediaElements(): void {
         })
         .catch((err) => {
           console.warn("[media-cache] hydrate failed:", cacheFile, err);
+          markBrokenMedia(el, "图片加载失败（缓存缺失或已过期）");
         })
         .finally(() => {
           if (el.isConnected) {
@@ -1231,6 +1232,24 @@ function ensureCacheHydrateObserver(): void {
   cacheHydrateObserver.observe(document.documentElement, { childList: true, subtree: true });
 }
 ensureCacheHydrateObserver();
+// 破图兜底：远程链接过期/缓存缺失时收起大占位，换小提示，不留破图图标
+function markBrokenMedia(el: HTMLElement, reason: string): void {
+  if (!el.isConnected || el.dataset.mediaBroken === "1") return;
+  el.dataset.mediaBroken = "1";
+  const note = document.createElement("span");
+  note.className = "media-broken-note";
+  note.textContent = reason;
+  el.replaceWith(note);
+}
+document.addEventListener("error", (ev) => {
+  const el = ev.target as HTMLElement | null;
+  if (el instanceof HTMLImageElement && el.getAttribute("src")) {
+    markBrokenMedia(el, "图片加载失败（链接过期或缓存缺失）");
+  } else if (el instanceof HTMLVideoElement && el.getAttribute("src")) {
+    markBrokenMedia(el, "视频加载失败（链接过期或缓存缺失）");
+  }
+}, true);
+
 
 function formatFileBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return "";

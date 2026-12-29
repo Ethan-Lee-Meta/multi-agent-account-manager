@@ -18034,3 +18034,4 @@ html[data-theme="dark"] .update-grace-banner {
 .home-cmd-item.active{background:var(--rail-active);border-color:var(--card-active-border)}
 .fc-route-reason{font-size:12px;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:7px 10px;line-height:1.5}
 .fc-budget-note{margin-top:12px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:14px;padding:10px 14px;font-size:13px;line-height:1.6}
+.media-broken-note{display:inline-flex;align-items:center;padding:6px 10px;border:1px dashed #d4d4d8;border-radius:8px;color:#71717a;font-size:12px;background:#fafafa;max-width:100%}

@@ -203,6 +203,16 @@ function previewHtml(def: StageDef, stageNodes: Node[], approvals: Approval[],
       </button>`).join("")}</div>
       <div class="fc-meta">${imgs.length} 个 take 并排对比 · 点选即选定并回写，下游用选定图</div>`;
   }
+  // 文本阶段（选品/剧本/调研等）优先文档预览，output 里顺带提到的图片链接
+  // 不抢占卡面成大破图占位（Mary 2026-12-29 截图）
+  const textFirst = !["image", "video", "publish"].includes(def.key);
+  const docText = stageNodes.map((n) => (n.output ?? "").trim()).filter(Boolean).pop()
+    ?? approvals[0]?.content?.trim() ?? "";
+  if (textFirst && docText) {
+    const body = esc(docText.slice(0, 600)).replace(
+      /(https?:\/\/[^\s<>"']+)/g, `<a href="$1" target="_blank" rel="noreferrer">$1</a>`);
+    return `<div class="fc-doc">${body}${docText.length > 600 ? "…" : ""}</div>`;
+  }
   if (vids.length) {
     const vi = Math.min(takeIdx[def.key] ?? 0, vids.length - 1);
     return `<div class="fc-media">${mediaTag(vids[vi], "fc-media-el")}</div>
